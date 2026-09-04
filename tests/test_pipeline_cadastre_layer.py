@@ -81,6 +81,7 @@ def test_the_step_writes_the_layer_and_its_summary(built_city: Path, tmp_path: P
         "fetched": 2,
         "cached": 1,
         "failed": 1,
+        "split": 0,
         "buildings": 1,
     }
     assert any("window lost" in line and "out of limits" in line for line in lines)

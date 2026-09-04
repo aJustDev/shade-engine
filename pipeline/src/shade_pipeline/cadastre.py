@@ -79,9 +79,25 @@ what is slow gets one more try (:data:`RETRIES`) instead of a longer wait.
 RETRIES: Final = 1
 """Extra attempts for a window whose failure is the network's, not the service's.
 
-A timeout or a dropped connection is retried once; an ``ExceptionReport`` --
-the bbox cap, a malformed request -- is not, because the same question gets
-the same answer.
+A dropped connection or a 5xx is retried once; an ``ExceptionReport`` -- the
+bbox cap, a malformed request -- is not, because the same question gets the
+same answer. A **timeout** is not retried either: it is split (see
+:data:`MIN_WINDOW_M`), because a window the service needs more than a minute
+to answer is a window that is too big for it, and asking again just waits
+twice.
+"""
+
+MIN_WINDOW_M: Final = 125.0
+"""The smallest window worth asking for; below it a failure is final.
+
+A window can be too big for the service in two ways that look nothing alike
+from outside: refused outright (``Area of extension out of limits``) or
+answered so slowly that the read times out. Measured on Montilla's centre:
+a 500 m window with 669 buildings takes **66 s to the first byte** and 3.1 MB,
+so a flat timeout either drops the dense blocks (60 s) or waits three minutes
+on every stalled one (180 s). Splitting the window in four instead scales the
+wait with the density, and 125 m is two halvings below the 500 m default --
+an eighth of the area -- past which a failure is not about size.
 """
 
 CADASTRE_FILENAME: Final = "cadastre.geojson"
@@ -125,6 +141,8 @@ class CadastreResult:
     failed: int
     failures: tuple[str, ...]
     """One line per failed window: the rectangle and the reason, for the log."""
+    split: int = 0
+    """Windows the service could not take whole and were asked for in quarters."""
 
     @property
     def answered(self) -> int:
@@ -137,6 +155,7 @@ class CadastreResult:
             "fetched": self.fetched,
             "cached": self.cached,
             "failed": self.failed,
+            "split": self.split,
             "buildings": len(self.polygons),
         }
 
@@ -184,13 +203,15 @@ class CadastreSource:
         missing the same block for ever without anything ever failing.
         """
         say = progress if progress is not None else lambda _message: None
-        windows = list(_windows(bbox, self.window_m))
-        total = len(windows)
+        pending = list(_windows(bbox, self.window_m))
         found: dict[str, Polygon] = {}
-        fetched = cached = 0
+        fetched = cached = split = done = 0
         failures: list[str] = []
         started = time.monotonic()
-        for index, window in enumerate(windows, start=1):
+        while pending:
+            window = pending.pop(0)
+            done += 1
+            total = done + len(pending)
             path = self.cache_dir / _cache_name(window, crs)
             from_disk = path.exists()
             try:
@@ -198,8 +219,18 @@ class CadastreSource:
                 buildings = _buildings(payload)
             except (httpx.HTTPError, CadastreError, OSError) as error:
                 reason = _reason(error)
-                failures.append(f"{_label(window)}: {reason}")
-                say(f"cadastre [{index}/{total}] {_label(window)} failed: {reason}")
+                if _too_big(error) and _side(window) > MIN_WINDOW_M:
+                    # Front of the queue, so the block finishes before the sweep
+                    # moves on and the log reads as one story per window.
+                    pending[0:0] = _quarters(window)
+                    split += 1
+                    say(
+                        f"cadastre [{done}/{total + 4}] {_label(window)} {reason}; "
+                        f"asking in quarters"
+                    )
+                else:
+                    failures.append(f"{_label(window)}: {reason}")
+                    say(f"cadastre [{done}/{total}] {_label(window)} failed: {reason}")
             else:
                 found.update(buildings)
                 if from_disk:
@@ -209,7 +240,7 @@ class CadastreSource:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(payload)
                 say(
-                    f"cadastre [{index}/{total}] {_label(window)} {len(buildings)} buildings"
+                    f"cadastre [{done}/{total}] {_label(window)} {len(buildings)} buildings"
                     + (" (cached)" if from_disk else "")
                 )
             elapsed = time.monotonic() - started
@@ -217,17 +248,18 @@ class CadastreSource:
                 events,
                 "cadastre",
                 "window",
-                done=index,
-                total=total,
-                eta_s=round(elapsed / index * (total - index), 1),
+                done=done,
+                total=done + len(pending),
+                eta_s=round(elapsed / done * len(pending), 1),
             )
         return CadastreResult(
             polygons=tuple(polygon for polygon in found.values() if polygon.area >= MIN_AREA_M2),
-            windows=total,
+            windows=fetched + cached + len(failures),
             fetched=fetched,
             cached=cached,
             failed=len(failures),
             failures=tuple(failures),
+            split=split,
         )
 
     def _download(self, window: Bbox, crs: str) -> bytes:
@@ -255,10 +287,40 @@ class CadastreSource:
 
 
 def _retryable(error: httpx.HTTPError) -> bool:
-    """A transport failure, or a server that says it is the one having trouble."""
+    """A transport failure, or a server that says it is the one having trouble.
+
+    Not a timeout: that is the window's size talking, and it gets split.
+    """
+    if isinstance(error, httpx.TimeoutException):
+        return False
     if isinstance(error, httpx.TransportError):
         return True
     return isinstance(error, httpx.HTTPStatusError) and error.response.status_code >= 500
+
+
+def _too_big(error: Exception) -> bool:
+    """The two ways the service says a window is more than it will answer."""
+    if isinstance(error, httpx.TimeoutException):
+        return True
+    return isinstance(error, CadastreError) and "out of limits" in str(error)
+
+
+def _side(window: Bbox) -> float:
+    min_x, min_y, max_x, max_y = window
+    return max(max_x - min_x, max_y - min_y)
+
+
+def _quarters(window: Bbox) -> list[Bbox]:
+    """The window cut in four at its midpoints, in the same column-major order."""
+    min_x, min_y, max_x, max_y = window
+    mid_x = (min_x + max_x) / 2.0
+    mid_y = (min_y + max_y) / 2.0
+    return [
+        (min_x, min_y, mid_x, mid_y),
+        (min_x, mid_y, mid_x, max_y),
+        (mid_x, min_y, max_x, mid_y),
+        (mid_x, mid_y, max_x, max_y),
+    ]
 
 
 def _reason(error: Exception) -> str:

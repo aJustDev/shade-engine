@@ -193,9 +193,14 @@ def test_an_exception_answer_is_never_written_to_the_cache(tmp_path: Path) -> No
 
     assert source.fetch((0.0, 0.0, 400.0, 400.0), "EPSG:25830") == []
     assert list(tmp_path.iterdir()) == []
-    # And the next run asks again instead of believing the file.
+    # And the next run asks again instead of believing the file. The count is
+    # per run, not one: a refused window is asked for in quarters down to the
+    # floor (400 -> 200 -> 100 m: 1 + 4 + 16), and none of that is cached.
+    first = calls["n"]
     source.fetch((0.0, 0.0, 400.0, 400.0), "EPSG:25830")
-    assert calls["n"] == 2
+    assert first == 21
+    assert calls["n"] == 2 * first
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_the_service_being_down_is_an_empty_layer_and_not_a_failed_build(
@@ -248,9 +253,10 @@ def test_a_crs_the_service_cannot_be_asked_for_says_so(tmp_path: Path) -> None:
 def test_the_report_counts_what_each_window_did(tmp_path: Path) -> None:
     """A layer with holes has to say so: from the outside it looks complete.
 
-    Four windows: one refused by the service, one answered from disk, two
-    fetched. The polygons are the same as before; what is new is that the
-    numbers travel with them.
+    Four windows of 400 m: one answered from disk, two fetched, and one the
+    service refuses -- which is asked for in quarters (200 m, refused again)
+    and then in sixteenths (100 m, below the floor: lost). The polygons are
+    the same as before; what is new is that the numbers travel with them.
     """
     good = _collection(_square("ES.SDGC.BU.A", 10.0, 10.0))
     (tmp_path / "bu-building-EPSG-25830-0-0-400-400.gml").write_bytes(
@@ -258,7 +264,8 @@ def test_the_report_counts_what_each_window_did(tmp_path: Path) -> None:
     )
 
     def answer(request: httpx.Request) -> httpx.Response:
-        if request.url.params.get("bbox", "").startswith("0.0,400.0,"):
+        x0, y0 = request.url.params.get("bbox", "0,0").split(",")[:2]
+        if float(x0) < 400.0 and float(y0) >= 400.0:
             return httpx.Response(200, content=BBOX_EXCEEDED)
         return httpx.Response(200, content=good)
 
@@ -271,22 +278,25 @@ def test_the_report_counts_what_each_window_did(tmp_path: Path) -> None:
 
     report = source.fetch_report((0.0, 0.0, 800.0, 800.0), "EPSG:25830", progress=lines.append)
 
-    assert (report.windows, report.fetched, report.cached, report.failed) == (4, 2, 1, 1)
+    # 3 leaves that answered + 16 sixteenths lost; the 1 + 4 split parents are
+    # neither, and `windows` counts what was actually answered or lost.
+    assert (report.windows, report.fetched, report.cached, report.failed) == (19, 2, 1, 16)
+    assert report.split == 5
     assert report.answered == 3
-    assert len(report.failures) == 1
-    assert "Area of extension out of limits" in report.failures[0]
+    assert all("Area of extension out of limits" in line for line in report.failures)
     assert len(report.polygons) == 2
-    assert sum("failed:" in line for line in lines) == 1
+    assert sum("failed:" in line for line in lines) == 16
+    assert sum("asking in quarters" in line for line in lines) == 5
     assert sum("(cached)" in line for line in lines) == 1
     assert lines[0].startswith("cadastre [1/4]")
 
 
-def test_a_transport_failure_is_retried_once_and_a_refusal_is_not(tmp_path: Path) -> None:
+def test_a_dropped_connection_is_retried_once_and_a_refusal_is_not(tmp_path: Path) -> None:
     """The network gets a second chance; the service's own answer does not.
 
-    A timeout on a bad afternoon is worth one more try. ``Area of extension out
-    of limits`` is the same answer every time, so asking again only doubles
-    the wait -- and doubles the calls the cache test above pins.
+    A dropped connection on a bad afternoon is worth one more try. ``Area of
+    extension out of limits`` is the same answer every time, so asking again
+    only doubles the wait -- and doubles the calls the cache test above pins.
     """
     good = _collection(_square("ES.SDGC.BU.A", 10.0, 10.0))
     calls = {"n": 0}
@@ -294,7 +304,7 @@ def test_a_transport_failure_is_retried_once_and_a_refusal_is_not(tmp_path: Path
     def flaky(_request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
         if calls["n"] == 1:
-            raise httpx.ReadTimeout("stalled")
+            raise httpx.ConnectError("reset")
         return httpx.Response(200, content=good)
 
     source = CadastreSource(
@@ -305,17 +315,62 @@ def test_a_transport_failure_is_retried_once_and_a_refusal_is_not(tmp_path: Path
 
     calls["n"] = 0
 
-    def always_stalled(_request: httpx.Request) -> httpx.Response:
+    def always_down(_request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
-        raise httpx.ReadTimeout("stalled")
+        raise httpx.ConnectError("reset")
 
     source = CadastreSource(
         cache_dir=tmp_path / "again",
-        client=httpx.Client(transport=httpx.MockTransport(always_stalled)),
+        client=httpx.Client(transport=httpx.MockTransport(always_down)),
     )
     report = source.fetch_report((0.0, 0.0, 400.0, 400.0), "EPSG:25830")
     assert (report.fetched, report.failed, calls["n"]) == (0, 1, 2)
-    assert "ReadTimeout" in report.failures[0]
+    assert "ConnectError" in report.failures[0]
+
+
+def test_a_window_the_service_cannot_answer_in_time_is_asked_in_quarters(
+    tmp_path: Path,
+) -> None:
+    """Montilla's centre: 66 s to the first byte for 500 m and 669 buildings.
+
+    A flat timeout either drops the dense blocks or waits minutes on every
+    stalled one. Splitting scales the wait with the density: the 400 m window
+    times out, its four 200 m quarters answer, and the layer is whole.
+    """
+    good = _collection(_square("ES.SDGC.BU.A", 10.0, 10.0))
+    asked: list[str] = []
+
+    def dense(request: httpx.Request) -> httpx.Response:
+        bbox = request.url.params["bbox"]
+        asked.append(bbox)
+        if bbox.startswith("0.0,0.0,400.0,400.0"):
+            raise httpx.ReadTimeout("66 s to the first byte")
+        return httpx.Response(200, content=good)
+
+    source = CadastreSource(
+        cache_dir=tmp_path, client=httpx.Client(transport=httpx.MockTransport(dense))
+    )
+    lines: list[str] = []
+
+    report = source.fetch_report((0.0, 0.0, 400.0, 400.0), "EPSG:25830", progress=lines.append)
+
+    assert (report.windows, report.fetched, report.failed, report.split) == (4, 4, 0, 1)
+    assert len(asked) == 5
+    assert asked[1].startswith("0.0,0.0,200.0,200.0")
+    assert any("asking in quarters" in line for line in lines)
+    # A quarter below the floor that still times out is lost, not split again.
+    asked.clear()
+
+    def always_slow(_request: httpx.Request) -> httpx.Response:
+        asked.append("x")
+        raise httpx.ReadTimeout("stalled")
+
+    source = CadastreSource(
+        cache_dir=tmp_path / "slow",
+        client=httpx.Client(transport=httpx.MockTransport(always_slow)),
+    )
+    report = source.fetch_report((0.0, 0.0, 200.0, 200.0), "EPSG:25830")
+    assert (report.windows, report.failed, report.split, len(asked)) == (4, 4, 1, 5)
 
 
 def test_every_window_emits_a_progress_event(tmp_path: Path) -> None:
