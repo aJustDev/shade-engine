@@ -149,14 +149,36 @@ def test_a_tile_the_area_only_grazes_is_still_swept(tmp_path: Path) -> None:
 
 
 def test_sweep_estimate_matches_the_measured_build() -> None:
-    """The reference build: 1489 x 860 px, 64 sectors, 500 m, serial, 15m 56s.
+    """The reference: montilla-test, 24 tiles of 256, 64 sectors, 500 m, serial, 57.5 s.
 
     Pinned because every minute this command promises comes off this constant;
-    a silent drift here is a plan built on a number nobody measured.
+    a silent drift here is a plan built on a number nobody measured. The
+    figures are ``bench/bench_sweep_rate.py`` on 2026-09-04, and the swept
+    pixel count is tiles times tile area, not the bbox.
     """
-    measured = 15 * 60 + 56
-    estimate = sweep_seconds(1489 * 860, 64, 500.0, 1.0, 1)
-    assert estimate == pytest.approx(measured, rel=0.05)
+    swept = 24 * 256 * 256
+    assert sweep_seconds(swept, 64, 500.0, 1.0, 1) == pytest.approx(57.5, rel=0.05)
+    # The parallel term, from the same bench: x8.33 on the twelve cores.
+    assert sweep_seconds(swept, 64, 500.0, 1.0, 12) == pytest.approx(57.5 / 8.33, rel=0.05)
+    # Hyperthreads count a quarter each: x9.52 on 24 workers, not x19.
+    assert sweep_seconds(swept, 64, 500.0, 1.0, 24) == pytest.approx(57.5 / 9.52, rel=0.05)
+    # And the tile size, serial: 512 four percent faster, 128 twenty-nine slower.
+    assert sweep_seconds(swept, 64, 500.0, 1.0, 1, 512) == pytest.approx(57.5 * 0.96, rel=0.05)
+    assert sweep_seconds(swept, 64, 500.0, 1.0, 1, 128) == pytest.approx(57.5 * 1.29, rel=0.05)
+
+
+def test_sweep_estimate_matches_the_one_real_sweep_of_that_day() -> None:
+    """Montilla, 314 tiles of 256 on 12 workers: 94 s in the build log."""
+    swept = 314 * 256 * 256
+    assert sweep_seconds(swept, 64, 500.0, 1.0, 12, 256) == pytest.approx(94.0, rel=0.10)
+
+
+def test_a_pool_is_never_faster_than_its_tiles() -> None:
+    """Six tiles of 512 on twelve workers is six workers: the other six idle."""
+    six_tiles = 6 * 512 * 512
+    assert sweep_seconds(six_tiles, 64, 500.0, 1.0, 12, 512) == pytest.approx(
+        sweep_seconds(six_tiles, 64, 500.0, 1.0, 6, 512)
+    )
 
 
 def test_sweep_estimate_scales_with_the_work() -> None:

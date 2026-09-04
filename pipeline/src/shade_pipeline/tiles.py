@@ -41,7 +41,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Final
@@ -77,6 +77,7 @@ from shade_pipeline.budget import (
     check_worker_budget,
     cpu_budget,
     estimate_tiles_worker_bytes,
+    rss_snapshot,
     warn_if_serial_is_tight,
 )
 from shade_pipeline.cadastre import CATASTRO_ATTRIBUTION
@@ -729,6 +730,10 @@ class RenderResult:
     state_s: float
     when: datetime | None = None
     sun: SunPosition | None = None
+    peak_rss_b: int | None = None
+    """The worker's high-water mark after this unit, so the parent can compare
+    what a worker really touched against :data:`budget.TILES_BYTES_PER_PIXEL`.
+    None where there is no procfs, or for a reused unit nobody rendered."""
     urls: tuple[tuple[str, str], ...] = ()
     reused: bool = False
     """True when the archives were already on disk and this run did not touch them.
@@ -805,7 +810,11 @@ def render_unit(job: RenderJob) -> RenderResult:
     The same function on both paths -- called directly in serial, submitted to
     the pool in parallel -- so the two cannot drift apart.
     """
-    return _render_static(job) if job.static is not None else _render_instant(job)
+    result = _render_static(job) if job.static is not None else _render_instant(job)
+    # Stamped here, on the way out of the worker, because this is the one place
+    # every unit passes through and the peak is only meaningful after the work.
+    snapshot = rss_snapshot()
+    return replace(result, peak_rss_b=None if snapshot is None else snapshot["peak"])
 
 
 def _write(
@@ -1264,6 +1273,7 @@ def build_tiles(
     build_start = time.monotonic()
     total_written = 0
     total_skipped = 0
+    peak_rss_b = 0
     total_bytes = sum(result.size for result in reused)
     version = int(time.time())
     if not pending:
@@ -1298,6 +1308,8 @@ def build_tiles(
             # there is no meaningful "current" one. The ETA is held back until
             # the first full batch has landed, because until then the elapsed
             # time covers units that have not finished.
+            if result.peak_rss_b is not None:
+                peak_rss_b = max(peak_rss_b, result.peak_rss_b)
             line = (
                 f"[{done}/{len(pending)}] {result.label} done in "
                 f"{format_duration(result.elapsed_s)} "
@@ -1451,6 +1463,15 @@ def build_tiles(
         f"{format_bytes(total_bytes)}, {total_written} tiles written, "
         f"{total_skipped} skipped" + (f", {len(reused)} units reused" if reused else "") + ")"
     )
+    if peak_rss_b:
+        # The self-check that keeps TILES_BYTES_PER_PIXEL honest: what a worker
+        # really touched, beside what the budget assumed for it. A peak above
+        # the model is the number to put in budget.py next; a peak far below it
+        # is workers left on the table.
+        echo(
+            f"peak worker RSS {format_bytes(peak_rss_b)} against "
+            f"{format_bytes(per_worker)} modelled ({100.0 * peak_rss_b / per_worker:.0f}%)"
+        )
     emit(
         events,
         "tiles",
@@ -1461,6 +1482,8 @@ def build_tiles(
         bytes=total_bytes,
         elapsed_s=round(elapsed, 1),
         directory=str(tiles_dir),
+        peak_rss_b=peak_rss_b or None,
+        modelled_rss_b=per_worker,
     )
     return tiles_dir
 

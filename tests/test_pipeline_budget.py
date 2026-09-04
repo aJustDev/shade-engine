@@ -12,6 +12,7 @@ from shade_pipeline.budget import (
     cpu_budget,
     estimate_sweep_worker_bytes,
     estimate_tiles_worker_bytes,
+    rss_snapshot,
 )
 
 GIB = 2**30
@@ -46,13 +47,25 @@ def test_sweep_estimate_scales_with_the_knobs() -> None:
 
 
 def test_tiles_estimate_covers_the_measured_instant() -> None:
-    """One Cordoba instant peaked at 1.481 MiB; the model must sit above it.
+    """One Montilla render worker peaked at 1,663 MiB; the model must sit above it.
 
     And not far above: this is the number that decides how many tile workers
-    fit, and the phase is bound by memory, not by cores.
+    fit, and the phase is bound by memory, not by cores. Measured on
+    2026-09-04 from ``/proc/<pid>/status`` (VmHWM) of twelve live workers over
+    4253 x 6414 px; the old reference, 1,481 MiB for a Cordoba instant, was a
+    derivation and sat a third under what a worker really touches.
     """
-    estimate = estimate_tiles_worker_bytes(*CORDOBA_SHAPE)
-    assert 1481 * 2**20 < estimate < 2 * 1481 * 2**20
+    estimate = estimate_tiles_worker_bytes(6414, 4253)
+    assert 1663 * 2**20 < estimate < 1.25 * 1663 * 2**20
+
+
+def test_rss_snapshot_reads_the_three_numbers_that_matter() -> None:
+    """Peak, anonymous and file-backed, in bytes, from the running process."""
+    snapshot = rss_snapshot()
+    if snapshot is None:
+        pytest.skip("no procfs")
+    assert set(snapshot) == {"peak", "anon", "file"}
+    assert snapshot["peak"] >= snapshot["anon"] > 0
 
 
 def test_tiles_estimate_scales_with_the_city() -> None:

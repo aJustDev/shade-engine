@@ -52,20 +52,47 @@ from shade_pipeline.progress import format_bytes, format_duration
 WGS84: Final = "EPSG:4326"
 DEFAULT_TILE_SIZES: Final = (128, 256, 512)
 
-SWEEP_PX_PER_CORE_S: Final = 1340.0
+SWEEP_PX_PER_CORE_S: Final = 27340.0
 """Inner pixels one core sweeps per second, at the reference configuration.
 
 Measured on ``montilla-test`` (1489 x 860 px, 64 sectors, 500 m radius,
-1 m/px, ``--tile-size 256``): 15m 56s serial, so 1,339 px/s. Cost per pixel is
-proportional to sectors times samples per sector, which is what the
-``REFERENCE_*`` constants below normalise against.
-"""
-PARALLEL_PENALTY: Final = 0.114
-"""Amdahl-style term fitted to the same city: x2.67 on 3 workers, x4.16 on 7.
+1 m/px, ``--tile-size 256``, 24 tiles): **57.5 s serial**, so 27,340 px/s.
+Cost per pixel is proportional to sectors times samples per sector, which is
+what the ``REFERENCE_*`` constants below normalise against.
 
-Sweep workers share memory bandwidth, and the last cores of an SMT machine are
-not whole cores. Ignoring this would promise a linear speedup the machine has
-never once delivered.
+**This number belongs to a machine**, named in :data:`SWEEP_REFERENCE` and
+printed with every estimate. The previous value, 1,340 px/s, was the old
+laptop *before* the fase 13 kernel (ADR-026/027, 8.4x), and on 2026-09-04 it
+priced a 94 s sweep at 47m 30s. Measured by ``bench/bench_sweep_rate.py``,
+which is how to recalibrate it on the next machine.
+"""
+SWEEP_REFERENCE: Final = "Ryzen 9 9955HX3D under WSL2, 12 cores / 24 threads, 2026-09-04"
+"""Where :data:`SWEEP_PX_PER_CORE_S` and the parallel terms were measured."""
+
+PARALLEL_PENALTY: Final = 0.04
+"""Amdahl-style term over the physical cores: x2.84 on 3, x5.49 on 6, x8.33 on 12.
+
+Sweep workers share memory bandwidth, so twelve of them are not twelve times
+one. The fit is exact at 12 and a little pessimistic at 3 and 6, which is the
+right side to be wrong on for a number a person plans an afternoon around.
+"""
+REFERENCE_CORES: Final = 12
+"""Physical cores of the reference machine; workers past it are hyperthreads."""
+SMT_WORTH: Final = 0.25
+"""What a worker beyond :data:`REFERENCE_CORES` is worth, in cores.
+
+Measured: 24 workers on 12 cores give x9.52 against x8.33 for 12, so the second
+thread of a core adds about a quarter of a core to this kernel. Cheap to use,
+not worth planning around.
+"""
+TILE_SIZE_FACTOR: Final = {128: 1.29, 256: 1.0, 512: 0.96}
+"""Seconds per swept pixel relative to tile 256, serial, same machine and kernel.
+
+128 pays for its pad: every tile reads 500 px around itself, and at 128 that is
+seventy-eight times the tile's own area. 512 is *faster* per pixel by 4%; the
+"512 runs about 12% slower" this used to quote in prose was the old kernel's
+cache behaviour. What still favours 256 is not the kernel: more tiles balance
+better across workers and skip more of the area's outside (ADR-020).
 """
 REFERENCE_SECTORS: Final = 64
 REFERENCE_SAMPLES: Final = 500.0
@@ -327,18 +354,35 @@ def coverage_mask(geometry: BaseGeometry, bbox: Bbox, resolution_m: float) -> np
 
 
 def sweep_seconds(
-    swept_px: int, sectors: int, max_distance_m: float, resolution_m: float, workers: int
+    swept_px: int,
+    sectors: int,
+    max_distance_m: float,
+    resolution_m: float,
+    workers: int,
+    tile_size: int = 256,
 ) -> float:
     """Estimated sweep time, normalized off the measured reference build.
 
     Cost per pixel is proportional to sectors (one pass each) times samples per
     sector (``max_distance / resolution``), so a city with a different radius
-    or resolution scales off the same measurement.
+    or resolution scales off the same measurement; the tile size scales it by
+    :data:`TILE_SIZE_FACTOR`. Workers past the reference machine's cores count
+    as :data:`SMT_WORTH` of a core each, and a pool can never be faster than
+    the number of tiles allows: six tiles on twelve workers is six workers.
+
+    Checked against the one real sweep of the day it was fitted: Montilla, 314
+    tiles of 256 on 12 workers, 94 s measured against 90 s estimated.
     """
-    per_pixel = (sectors / REFERENCE_SECTORS) * (
-        (max_distance_m / resolution_m) / REFERENCE_SAMPLES
+    per_pixel = (
+        (sectors / REFERENCE_SECTORS)
+        * ((max_distance_m / resolution_m) / REFERENCE_SAMPLES)
+        * TILE_SIZE_FACTOR.get(tile_size, 1.0)
     )
-    speedup = workers / (1.0 + PARALLEL_PENALTY * (workers - 1))
+    tiles = max(1, math.ceil(swept_px / (tile_size * tile_size)))
+    rounds = math.ceil(tiles / workers)
+    busy = min(float(workers), tiles / rounds)
+    effective = min(busy, REFERENCE_CORES) + SMT_WORTH * max(0.0, busy - REFERENCE_CORES)
+    speedup = effective / (1.0 + PARALLEL_PENALTY * (effective - 1))
     return swept_px * per_pixel / (SWEEP_PX_PER_CORE_S * speedup)
 
 
@@ -453,7 +497,7 @@ def format_plan(plan: AreaPlan, config: CityConfig) -> str:
 
     lines += [
         "",
-        "sweep (estimates; measured at 64 sectors, 500 m, 1 m/px, --tile-size 256)",
+        f"sweep (estimates; rate measured on {SWEEP_REFERENCE})",
     ]
     for saving in plan.savings:
         serial = sweep_seconds(
@@ -462,6 +506,7 @@ def format_plan(plan: AreaPlan, config: CityConfig) -> str:
             config.horizon_max_distance_m,
             config.resolution_m,
             1,
+            saving.tile_size,
         )
         parallel = sweep_seconds(
             saving.swept_px,
@@ -469,6 +514,7 @@ def format_plan(plan: AreaPlan, config: CityConfig) -> str:
             config.horizon_max_distance_m,
             config.resolution_m,
             plan.workers,
+            saving.tile_size,
         )
         marker = " <-" if saving.tile_size == plan.tile_size else ""
         lines.append(
@@ -478,8 +524,8 @@ def format_plan(plan: AreaPlan, config: CityConfig) -> str:
             f"{format_duration(parallel)} on {plan.workers} workers{marker}"
         )
     lines.append(
-        "  (the rate is measured at tile 256; 512 runs about 12% slower per pixel, "
-        "128 is unmeasured)"
+        "  (per pixel, 512 is 4% faster than 256 and 128 is 29% slower; "
+        "workers past 12 are hyperthreads and count a quarter each)"
     )
     lines.append(
         f"  memory at tile {plan.tile_size}: {format_bytes(plan.sweep_worker_bytes)} per worker, "

@@ -116,6 +116,29 @@ def available_bytes() -> int | None:
     return min(readable) if readable else None
 
 
+def rss_snapshot() -> dict[str, int] | None:
+    """This process's resident memory, in bytes: peak, anonymous, file-backed.
+
+    From ``/proc/self/status``: ``VmHWM`` is the high-water mark of the
+    resident set, ``RssAnon`` what is really ours right now and ``RssFile``
+    the memmapped and shared pages the kernel can drop under pressure. The
+    split is the point: a build parent that "touched 9.3 GiB" is a different
+    problem if those are cube memmaps than if they are numpy temporaries.
+    ``None`` where there is no procfs.
+    """
+    try:
+        text = Path("/proc/self/status").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    wanted = {"VmHWM": "peak", "RssAnon": "anon", "RssFile": "file"}
+    found: dict[str, int] = {}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        if key in wanted:
+            found[wanted[key]] = int(rest.split()[0]) * 1024
+    return found if len(found) == len(wanted) else None
+
+
 def cpu_budget() -> int:
     """Cores this process may actually use: cgroup quota first, affinity after.
 
@@ -161,16 +184,26 @@ def estimate_sweep_worker_bytes(sectors: int, tile_size: int, pad_px: int) -> in
     return cubes + surfaces + working + in_flight
 
 
-TILES_BYTES_PER_PIXEL: Final = 34
+TILES_BYTES_PER_PIXEL: Final = 51
 """Peak bytes per raster pixel while one unit renders.
 
-Four float32 fields (the two horizon margins and the two signed distances)
-plus two uint8 labels is 18 bytes; then the float64 that
-``distance_transform_edt`` insists on, held one at a time. The last 8 belong to
-the relief unit, which is not an instant and holds a different pair: the DSM it
-reads and the illumination it computes from it, both float32 and both
-city-sized. Nothing here scales with zoom -- the tile grid never exists as an
-array, only 256 px windows do.
+**Measured, not derived.** Montilla, 2026-09-04, twelve workers over a
+4253 x 6414 px raster (27.3 Mpx), read from ``/proc/<pid>/status`` while they
+ran: 1.0 to 1.3 GiB of PSS in steady state and **1.61 to 1.66 GiB of VmHWM**,
+the peak. Minus the base below that is 49 to 50 bytes per pixel, and 51
+covers the largest of the twelve. The
+derivation that used to sit here summed the arrays it knew about to 34 --
+four float32 fields, two uint8 labels, the float64 ``distance_transform_edt``
+insists on, the relief unit's pair -- and missed a third of the peak, which is
+what a derivation of a transient does. The peak is the state raster, five
+seconds of each unit's eight minutes; the rest of the time a worker sits at
+two thirds of it, which is why sixteen gigabytes looked fine on a monitor
+while the budget was really twenty.
+
+Nothing here scales with zoom: the tile grid never exists as an array, only
+256 px windows do. ``build_tiles`` prints the peak it actually saw against
+this model at the end of every render, so the next drift is a line in a log
+and not a bad afternoon.
 """
 TILES_BASE_BYTES: Final = 360 * 1024 * 1024
 """What one render worker costs before any city-sized array exists.

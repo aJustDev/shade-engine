@@ -41,6 +41,7 @@ from shade_core.config import CityConfig
 from shade_core.engine import ARTIFACT_ENGINE_VERSION
 from shade_core.shade import NO_BLOCKER, Landcover
 from shade_pipeline.area import coverage_mask, read_area
+from shade_pipeline.budget import rss_snapshot
 from shade_pipeline.canopy import CANOPY_TAGS, canopy_mask
 from shade_pipeline.cog import write_cog
 from shade_pipeline.declutter import (
@@ -135,13 +136,30 @@ def build_city(
             progress(message)
 
     def phase(name: str, since: float, **payload: object) -> None:
-        """Close a phase on the structured channel, with what it cost."""
+        """Close a phase on the structured channel, with what it cost.
+
+        Time, and memory: the parent's peak so far and what of its resident set
+        is really its own against what is memmapped. Montilla's build parent
+        touched 9.3 GiB on 2026-09-04 and nobody could say which of the two it
+        was; now every build says, phase by phase, for the S8 that has to
+        decide what to chunk.
+        """
+        memory = rss_snapshot()
         emit(
             events,
             "build",
             "phase",
             name=name,
             elapsed_s=round(time.monotonic() - since, 1),
+            **(
+                {
+                    "rss_peak_b": memory["peak"],
+                    "rss_anon_b": memory["anon"],
+                    "rss_file_b": memory["file"],
+                }
+                if memory is not None
+                else {}
+            ),
             **payload,
         )
 

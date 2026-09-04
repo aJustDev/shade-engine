@@ -103,6 +103,13 @@ def test_the_build_reports_its_phases_and_its_sweep(tmp_path: Path) -> None:
     tiles = [event for event in seen if event.kind == "tile"]
     assert tiles, "the sweep should report tile by tile"
     assert tiles[-1].payload["done"] == tiles[-1].payload["total"]
+    # And what each phase cost in memory, split so the S8 question -- memmap
+    # or temporaries -- answers itself from the log.
+    sweep = next(
+        event for event in seen if event.kind == "phase" and event.payload["name"] == "sweep"
+    )
+    assert sweep.payload["rss_peak_b"] >= sweep.payload["rss_anon_b"] > 0
+    assert "rss_file_b" in sweep.payload
 
 
 def test_the_tile_render_reports_its_units(built_city: Path, tmp_path: Path) -> None:
@@ -119,3 +126,10 @@ def test_the_tile_render_reports_its_units(built_city: Path, tmp_path: Path) -> 
     assert len(units) == 4, "three static sets and one instant"
     assert units[-1].payload["done"] == units[-1].payload["total"]
     assert all(event.step == "tiles" for event in seen)
+    # The render tail has phases now, so the console's "latest phase" is not
+    # None for the minutes between the last unit and the manifest.
+    assert [e.payload["name"] for e in seen if e.kind == "phase"] == ["render", "outlines"]
+    # And the self-check: the peak a worker really touched, beside the model.
+    finished = seen[-1].payload
+    assert finished["peak_rss_b"] > 0
+    assert finished["modelled_rss_b"] > 0
