@@ -98,6 +98,14 @@ precision is right), `bench_s2_bias.py` and `bench_s2_datum.py` (how much is a
 fixable bias), `bench_s2_rss.py` (real memory, not the model),
 `bench_s2_final.py` (the shipped code, not a copy of it).
 
+**Fase 13.1 B, the machine.** `bench_sweep_rate.py` (the sweep rate of the
+machine it runs on, serial and at 3/6/12/24 workers, plus the per-tile-size
+factor measured serially). It is what `area.py`'s `SWEEP_PX_PER_CORE_S`,
+`PARALLEL_PENALTY`, `SMT_WORTH` and `TILE_SIZE_FACTOR` come from, and the
+command to run on the next machine before trusting a single estimate on it:
+
+    uv run python bench/bench_sweep_rate.py data/bench/montilla-test-padded.npz <label>
+
 **S3, the distance convention.** `bench_s3_offsets.py` (the geometric bias,
 exactly), `bench_s3_sweep.py` (a sweep per convention), `bench_s3_verdict.py`,
 `bench_s3_dda.py` (an arbiter from outside the family), `bench_s3_arbiter.py`,
