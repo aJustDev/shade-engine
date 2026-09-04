@@ -27,7 +27,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
-STEPS: tuple[str, ...] = ("area", "build", "graph", "tiles", "publish")
+STEPS: tuple[str, ...] = ("area", "basemap", "build", "graph", "cadastre", "tiles", "publish")
 """The chain a city walks, in order. ``runner`` owns the ordering; this is the
 vocabulary the ``step`` field draws from, so a reader can bucket events without
 knowing which command produced them."""

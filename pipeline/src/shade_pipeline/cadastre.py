@@ -34,17 +34,20 @@ and the string travels in the manifest so the viewer shows it.
 See ``shade-docs: learning/catastro-inspire.md``.
 """
 
+import json
 import re
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 from xml.etree import ElementTree
 
 import httpx
 from shapely.geometry import Polygon
 
 from shade_core.config import Bbox
+from shade_pipeline.events import EventSink, emit
 
 CATASTRO_WFS_URL: Final = "http://ovc.catastro.meh.es/INSPIRE/wfsBU.aspx"
 
@@ -62,13 +65,80 @@ a 500 m window over Montalban's centre answers with 263 buildings and 1.2 MB --
 and large enough that a city is tens of requests, not thousands.
 """
 
-HTTP_TIMEOUT_S: Final = 180.0
-"""Same as the tree inventory's: a public administration WFS is not fast."""
+HTTP_TIMEOUT: Final = httpx.Timeout(60.0, connect=10.0)
+"""Per request: ten seconds to connect, sixty to read.
+
+It was 180 s flat, "same as the tree inventory's", and that number priced a
+bad afternoon: over a connection losing half its packets each stalled window
+sat out the full three minutes before being dropped, and a city is a hundred
+of them. The service itself answers a 500 m window in two to four seconds when
+it answers at all, so sixty is generous for the read and ten for the connect;
+what is slow gets one more try (:data:`RETRIES`) instead of a longer wait.
+"""
+
+RETRIES: Final = 1
+"""Extra attempts for a window whose failure is the network's, not the service's.
+
+A timeout or a dropped connection is retried once; an ``ExceptionReport`` --
+the bbox cap, a malformed request -- is not, because the same question gets
+the same answer.
+"""
+
+CADASTRE_FILENAME: Final = "cadastre.geojson"
+"""The layer, under ``tiles/``, next to the LiDAR outlines it is compared to."""
+
+CADASTRE_SUMMARY_FILENAME: Final = "cadastre.json"
+"""How the layer was fetched, under ``tiles/`` beside it.
+
+Written by the step and copied into the manifest by whoever writes the
+manifest, because the two happen in different processes at different times:
+the tile render rewrites ``index.json`` whole, and a summary that only lived
+there would be lost on the next render. What it says is the honest quality
+signal for the layer -- a ``cadastre.geojson`` missing a third of its windows
+looks exactly like a complete one from the outside.
+"""
 
 MIN_AREA_M2: Final = 5.0
 """Below this a cadastral polygon is a porch or a slip, not a building to draw."""
 
 _GML_ID: Final = "{http://www.opengis.net/gml/3.2}id"
+
+
+@dataclass(frozen=True)
+class CadastreResult:
+    """The layer, and how much of the city it actually covers.
+
+    ``failed`` is the number this exists for. The fetch drops a window that
+    fails and keeps the rest -- half a city drawn beats none -- but a layer with
+    holes is indistinguishable from a complete one once it is a GeoJSON on
+    disk, so the count has to travel with it. Same reasoning as
+    :class:`shade_pipeline.outlines.OutlineSet` recording how many polygons
+    fell back to the traced staircase.
+    """
+
+    polygons: tuple[Polygon, ...]
+    windows: int
+    fetched: int
+    """Windows the service answered on this run."""
+    cached: int
+    """Windows answered from disk, from an earlier run."""
+    failed: int
+    failures: tuple[str, ...]
+    """One line per failed window: the rectangle and the reason, for the log."""
+
+    @property
+    def answered(self) -> int:
+        return self.fetched + self.cached
+
+    def summary(self) -> dict[str, Any]:
+        """What goes into ``cadastre.json`` and, from there, into the manifest."""
+        return {
+            "windows": self.windows,
+            "fetched": self.fetched,
+            "cached": self.cached,
+            "failed": self.failed,
+            "buildings": len(self.polygons),
+        }
 
 
 @dataclass(frozen=True)
@@ -87,28 +157,78 @@ class CadastreSource:
     def fetch(self, bbox: Bbox, crs: str) -> list[Polygon]:
         """Every registered building over ``bbox``, in ``crs``, deduplicated.
 
+        The polygons alone; :meth:`fetch_report` is the same fetch with the
+        counts and the progress, and is what the chain step calls.
+        """
+        return list(self.fetch_report(bbox, crs).polygons)
+
+    def fetch_report(
+        self,
+        bbox: Bbox,
+        crs: str,
+        *,
+        progress: Callable[[str], None] | None = None,
+        events: EventSink | None = None,
+    ) -> CadastreResult:
+        """The fetch, window by window, saying what each one did.
+
         A window that fails -- the service is down, or refuses that particular
         rectangle -- takes its own window with it and not the layer: this is an
-        aid, and half a city drawn is better than none.
+        aid, and half a city drawn is better than none. It is **counted** and
+        named in the log, because the alternative was twenty silent minutes
+        and five windows gone without a trace (2026-09-04, Montilla).
 
         **Only what parsed gets cached**, and the ordering is the whole point:
         an ``Area of extension out of limits`` written to disk would be replayed
         as this window's answer on every later run, and the city would go on
         missing the same block for ever without anything ever failing.
         """
+        say = progress if progress is not None else lambda _message: None
+        windows = list(_windows(bbox, self.window_m))
+        total = len(windows)
         found: dict[str, Polygon] = {}
-        for window in _windows(bbox, self.window_m):
+        fetched = cached = 0
+        failures: list[str] = []
+        started = time.monotonic()
+        for index, window in enumerate(windows, start=1):
             path = self.cache_dir / _cache_name(window, crs)
-            cached = path.exists()
+            from_disk = path.exists()
             try:
-                payload = path.read_bytes() if cached else self._download(window, crs)
-                found.update(_buildings(payload))
-            except httpx.HTTPError, CadastreError, OSError:
-                continue
-            if not cached:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(payload)
-        return [polygon for polygon in found.values() if polygon.area >= MIN_AREA_M2]
+                payload = path.read_bytes() if from_disk else self._download(window, crs)
+                buildings = _buildings(payload)
+            except (httpx.HTTPError, CadastreError, OSError) as error:
+                reason = _reason(error)
+                failures.append(f"{_label(window)}: {reason}")
+                say(f"cadastre [{index}/{total}] {_label(window)} failed: {reason}")
+            else:
+                found.update(buildings)
+                if from_disk:
+                    cached += 1
+                else:
+                    fetched += 1
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(payload)
+                say(
+                    f"cadastre [{index}/{total}] {_label(window)} {len(buildings)} buildings"
+                    + (" (cached)" if from_disk else "")
+                )
+            elapsed = time.monotonic() - started
+            emit(
+                events,
+                "cadastre",
+                "window",
+                done=index,
+                total=total,
+                eta_s=round(elapsed / index * (total - index), 1),
+            )
+        return CadastreResult(
+            polygons=tuple(polygon for polygon in found.values() if polygon.area >= MIN_AREA_M2),
+            windows=total,
+            fetched=fetched,
+            cached=cached,
+            failed=len(failures),
+            failures=tuple(failures),
+        )
 
     def _download(self, window: Bbox, crs: str) -> bytes:
         urn = _urn(crs)
@@ -122,9 +242,61 @@ class CadastreSource:
             "bbox": f"{min_x},{min_y},{max_x},{max_y},{urn}",
         }
         get = self.client.get if self.client is not None else httpx.get
-        response = get(self.url, params=params, timeout=HTTP_TIMEOUT_S, follow_redirects=True)
-        response.raise_for_status()
-        return bytes(response.content)
+        for attempt in range(RETRIES + 1):
+            try:
+                response = get(self.url, params=params, timeout=HTTP_TIMEOUT, follow_redirects=True)
+                response.raise_for_status()
+            except httpx.HTTPError as error:
+                if attempt == RETRIES or not _retryable(error):
+                    raise
+                continue
+            return bytes(response.content)
+        raise AssertionError("unreachable: the loop returns or raises")
+
+
+def _retryable(error: httpx.HTTPError) -> bool:
+    """A transport failure, or a server that says it is the one having trouble."""
+    if isinstance(error, httpx.TransportError):
+        return True
+    return isinstance(error, httpx.HTTPStatusError) and error.response.status_code >= 500
+
+
+def _reason(error: Exception) -> str:
+    """One line for the log: the class when the message is empty (timeouts are)."""
+    text = str(error).strip()
+    return f"{type(error).__name__}: {text}" if text else type(error).__name__
+
+
+def _label(window: Bbox) -> str:
+    """The window as ``x0,y0-x1,y1`` in whole metres, short enough for a log line."""
+    min_x, min_y, max_x, max_y = window
+    return f"{round(min_x)},{round(min_y)}-{round(max_x)},{round(max_y)}"
+
+
+def read_summary(tiles_dir: Path) -> dict[str, Any] | None:
+    """``cadastre.json`` as written by the step, or None when there is none."""
+    path = tiles_dir / CADASTRE_SUMMARY_FILENAME
+    if not path.exists():
+        return None
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else None
+
+
+def manifest_entries(tiles_dir: Path, version: int) -> dict[str, Any]:
+    """The manifest keys the layer earns, exactly when its file is on disk.
+
+    Shared by the tile render (which builds the manifest from scratch) and by
+    :func:`declare_in_manifest` (which patches one that exists), so the two
+    cannot disagree about what "having a cadastre layer" means. ``version`` is
+    the ``?v=`` cache buster the render stamps every URL with.
+    """
+    if not (tiles_dir / CADASTRE_FILENAME).exists():
+        return {}
+    entries: dict[str, Any] = {"cadastre_url": f"{CADASTRE_FILENAME}?v={version}"}
+    summary = read_summary(tiles_dir)
+    if summary is not None:
+        entries["cadastre"] = summary
+    return entries
 
 
 class CadastreError(RuntimeError):

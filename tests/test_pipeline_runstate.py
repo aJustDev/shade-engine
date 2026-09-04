@@ -172,7 +172,7 @@ def test_the_engine_only_makes_the_build_stale(cities_dir: Path) -> None:
     """basemap cuts a bbox and area prices the city: neither has seen the sweep."""
     digest = config_digest(cities_dir, "cube")
 
-    for step in ("area", "basemap", "graph", "tiles"):
+    for step in ("area", "basemap", "graph", "cadastre", "tiles"):
         state = _finished(step, digest, engine_version=None)
         assert state.status(step) is StepStatus.DONE, step
     assert ENGINE_STEPS == ("build",)

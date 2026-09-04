@@ -79,7 +79,8 @@ from shade_pipeline.budget import (
     estimate_tiles_worker_bytes,
     warn_if_serial_is_tight,
 )
-from shade_pipeline.cadastre import CATASTRO_ATTRIBUTION, CadastreSource
+from shade_pipeline.cadastre import CATASTRO_ATTRIBUTION
+from shade_pipeline.cadastre import manifest_entries as cadastre_manifest_entries
 from shade_pipeline.events import EventSink, emit
 from shade_pipeline.grid import grid_shape, transform_from_bbox
 from shade_pipeline.outlines import building_outlines, outlines_geojson
@@ -237,8 +238,6 @@ worker. A raster at 1 m cannot draw a straight wall at any zoom, and this is
 the layer that can.
 """
 
-CADASTRE_FILENAME: Final = "cadastre.geojson"
-"""The registered footprints, when the cadastre answered for this city."""
 
 OUTLINE_COLOR: Final = (150, 160, 178, 255)  # slate, brighter than the relief it sits on
 CADASTRE_COLOR: Final = (216, 158, 92, 255)  # ochre: a second opinion, told apart by hue
@@ -1113,19 +1112,16 @@ def write_vector_layers(
     artifact_dir: Path,
     tiles_dir: Path,
     *,
-    cadastre: CadastreSource | None,
     progress: Callable[[str], None],
-) -> tuple[str, ...]:
-    """Write the two vector layers and return the attribution they oblige.
+) -> None:
+    """Write the LiDAR outlines: our own building shapes, as vectors.
 
-    Neither is a tile pyramid, so neither goes through the render pool: they
-    are seconds of work on the parent, and putting a network fetch inside a
-    worker would buy nothing but a harder failure to read.
-
-    A layer that is not written has its file **removed**, because the manifest
-    advertises these keys by asking the directory what is on disk. Leaving a
-    stale ``cadastre.geojson`` behind would publish last week's answer as this
-    build's.
+    Not a tile pyramid, so it does not go through the render pool: seconds of
+    work on the parent. The cadastre used to be written here too, after the
+    render, and a network fetch at the tail of an hour of tiles turned out to
+    be the wrong place for it -- it is its own step now
+    (:mod:`shade_pipeline.cadastre_layer`), and the manifest below only asks
+    the directory whether its layer is there.
     """
     with rasterio.open(artifact_dir / LANDCOVER_FILENAME) as src:
         mask = src.read(1) == Landcover.BUILDING
@@ -1140,18 +1136,6 @@ def write_vector_layers(
         f"{outlines.area_m2 / 1e4:.1f} ha"
     )
 
-    if cadastre is not None:
-        footprints = cadastre.fetch(config.bbox, config.crs)
-        if footprints:
-            (tiles_dir / CADASTRE_FILENAME).write_text(
-                outlines_geojson(footprints, config.crs) + "\n", encoding="utf-8"
-            )
-            progress(f"{CADASTRE_FILENAME}: {len(footprints)} registered footprints")
-            return (CATASTRO_ATTRIBUTION,)
-        progress(f"{CADASTRE_FILENAME}: the cadastre had nothing here; layer not written")
-    (tiles_dir / CADASTRE_FILENAME).unlink(missing_ok=True)
-    return ()
-
 
 def build_tiles(
     config: CityConfig,
@@ -1162,7 +1146,6 @@ def build_tiles(
     max_zoom: int = DEFAULT_MAX_ZOOM,
     workers: int = 1,
     resume: bool = False,
-    cadastre: CadastreSource | None = None,
     progress: Callable[[str], None] | None = None,
     events: EventSink | None = None,
 ) -> Path:
@@ -1337,9 +1320,23 @@ def build_tiles(
                 eta_s=None if eta_s is None else round(eta_s, 1),
             )
 
-    extra_attribution = write_vector_layers(
-        config, Path(artifact_dir), tiles_dir, cadastre=cadastre, progress=echo
+    # Phases on the structured channel, as `build` has: the console reads the
+    # latest one, and until now the tail of this step -- vectors, manifest --
+    # ran under a bar that said "86 of 86" and nothing else.
+    emit(
+        events, "tiles", "phase", name="render", elapsed_s=round(time.monotonic() - build_start, 1)
     )
+    vectors_start = time.monotonic()
+    write_vector_layers(config, Path(artifact_dir), tiles_dir, progress=echo)
+    emit(
+        events,
+        "tiles",
+        "phase",
+        name="outlines",
+        elapsed_s=round(time.monotonic() - vectors_start, 1),
+    )
+    cadastre_entries = cadastre_manifest_entries(tiles_dir, version)
+    extra_attribution = (CATASTRO_ATTRIBUTION,) if cadastre_entries else ()
 
     canopy_url = f"{CANOPY_TILES_FILENAME}?v={version}"
     buildings_url = f"{BUILDINGS_TILES_FILENAME}?v={version}"
@@ -1417,11 +1414,7 @@ def build_tiles(
             if (tiles_dir / OUTLINES_FILENAME).exists()
             else {}
         ),
-        **(
-            {"cadastre_url": f"{CADASTRE_FILENAME}?v={version}"}
-            if (tiles_dir / CADASTRE_FILENAME).exists()
-            else {}
-        ),
+        **cadastre_entries,
         # Additive, and absent for a city without an area. bounds_wgs84 is the
         # rectangle the rasters cover; this is the part of it that was actually
         # computed, which is what a client should veil.

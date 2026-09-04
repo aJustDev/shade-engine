@@ -240,6 +240,25 @@ def check_ready(
         f"{len(manifest['instants'])} instants, z{manifest['min_zoom']}-{manifest['max_zoom']}"
     )
 
+    # A note, never a refusal: the cadastre is a second opinion the viewer draws
+    # beside our outlines ([[ADR-030]]), and a WFS that was down on render day
+    # must not keep a city off the server. What it must not do either is go
+    # up quietly with holes -- a layer missing a third of its windows looks
+    # exactly like a complete one -- so the step's own count is repeated here.
+    if "cadastre_url" not in manifest:
+        notes.append(
+            f"no cadastre layer; `shade-engine run {config.id} --only cadastre` adds it "
+            f"without re-rendering"
+        )
+    else:
+        fetched = manifest.get("cadastre")
+        if isinstance(fetched, dict) and int(fetched.get("failed", 0)) > 0:
+            notes.append(
+                f"the cadastre layer is missing {fetched['failed']} of "
+                f"{fetched['windows']} windows; `shade-engine run {config.id} --only cadastre` "
+                f"retries them"
+            )
+
     # Also a note. A city built by an older engine serves perfectly well -- it
     # just answers with the geometry of the day it was built -- and refusing
     # would leave every city already in production unable to be republished

@@ -19,7 +19,7 @@ import synthetic
 from conftest import CUBE_CITY
 from shade_pipeline import budget, cli, runner
 from shade_pipeline.basemap import BasemapError
-from shade_pipeline.cadastre import CadastreSource
+from shade_pipeline.cadastre import CadastreError, CadastreSource
 from shade_pipeline.footprints import OsmnxFootprintSource
 from shade_pipeline.horizon import HorizonParams
 from shade_pipeline.runner import (
@@ -401,35 +401,62 @@ def test_the_chain_corrects_roofs_like_the_standalone_command(
     assert ChainOptions().cadastre is True
 
 
-def test_the_chain_asks_the_cadastre_like_the_standalone_command(
+def test_the_cadastre_step_writes_the_layer_and_is_optional(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The third parameter with a default, and the third chance to diverge.
+    """Its own step now, between graph and tiles, and a dead WFS costs only itself.
 
-    Twice already a `build_city` argument the chain forgot to pass produced a
-    quietly different artifact. `build_tiles` now takes one too, so the two
-    invocations are checked against each other rather than trusted.
+    The fetch used to be the tail of the tile render, where a flaky connection
+    kept a finished render "running" for twenty silent minutes. Here the chain
+    hands the step a source, records what it did, and carries on without it
+    when the service answers nothing -- the same contract as ``graph``.
     """
     seen: list[dict[str, object]] = []
 
-    def spy(config: object, artifact_dir: Path, instants: object, **kw: object) -> Path:
-        seen.append(dict(kw))
-        return artifact_dir
+    def spy(config: object, artifact_dir: Path, source: object, **kw: object) -> object:
+        seen.append({"source": source, **kw})
+        raise CadastreError("the cadastre answered none of 4 windows")
 
-    monkeypatch.setattr("shade_pipeline.runner.build_tiles", spy)
-    # The artifacts are not what is under test here: this is about which
-    # arguments cross the boundary, and building a city to find out costs a
-    # minute per run.
+    monkeypatch.setattr("shade_pipeline.runner.write_cadastre_layer", spy)
+    monkeypatch.setattr("shade_pipeline.runner._require_artifacts", lambda *_args: None)
+    lines: list[str] = []
+
+    outcomes = run_chain(
+        "cube",
+        steps=("cadastre",),
+        options=_options(workspace, cadastre=True),
+        source=_source(workspace),  # type: ignore[arg-type]
+        progress=lines.append,
+    )
+
+    assert isinstance(seen[0]["source"], CadastreSource)
+    assert outcomes[0].status is StepStatus.FAILED
+    assert any("it is optional, carrying on" in line for line in lines)
+    state = RunState.open("cube", cities_dir=workspace / "cities", data_root=workspace / "data")
+    assert state.status("cadastre") is StepStatus.FAILED
+    assert "answered none" in (state.record("cadastre").error or "")
+
+
+def test_no_cadastre_skips_the_step_and_leaves_it_pending(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off is off: nothing fetched, nothing recorded, and ``status`` says pending."""
+    monkeypatch.setattr(
+        "shade_pipeline.runner.write_cadastre_layer",
+        lambda *_a, **_k: pytest.fail("the step ran with --no-cadastre"),
+    )
     monkeypatch.setattr("shade_pipeline.runner._require_artifacts", lambda *_args: None)
 
-    run_chain(
+    outcomes = run_chain(
         "cube",
-        steps=("tiles",),
-        options=_options(workspace, cadastre=True),
+        steps=("cadastre",),
+        options=_options(workspace, cadastre=False),
         source=_source(workspace),  # type: ignore[arg-type]
     )
 
-    assert isinstance(seen[0]["cadastre"], CadastreSource)
+    assert outcomes[0].status is StepStatus.PENDING
+    state = RunState.open("cube", cities_dir=workspace / "cities", data_root=workspace / "data")
+    assert state.status("cadastre") is StepStatus.PENDING
 
 
 def test_every_chain_switch_is_reachable_from_the_command_line() -> None:
@@ -482,8 +509,15 @@ def test_the_tree_audit_needs_the_city_to_declare_an_inventory(
 
 
 def test_step_slicing() -> None:
-    assert steps_between("build", "tiles") == ("build", "graph", "tiles")
-    assert steps_between(None, None) == ("area", "basemap", "build", "graph", "tiles")
+    assert steps_between("build", "tiles") == ("build", "graph", "cadastre", "tiles")
+    assert steps_between(None, None) == (
+        "area",
+        "basemap",
+        "build",
+        "graph",
+        "cadastre",
+        "tiles",
+    )
     assert steps_between("tiles", "tiles") == ("tiles",)
     assert steps_between(None, "publish") == CHAIN
 

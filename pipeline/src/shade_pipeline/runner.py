@@ -1,6 +1,6 @@
 """The chain a city walks, driven from its state file rather than from memory.
 
-``area`` -> ``basemap`` -> ``build`` -> ``graph`` -> ``tiles`` -> ``publish``.
+``area`` -> ``basemap`` -> ``build`` -> ``graph`` -> ``cadastre`` -> ``tiles`` -> ``publish``.
 Each step writes
 its own log and event stream, records what it did in
 :mod:`shade_pipeline.runstate`, and stops the chain if it fails. Re-running
@@ -10,7 +10,9 @@ between a six-hour render being interrupted and being lost.
 The graph runs *before* the tiles even though nothing forces the order: it is
 eight minutes against six hours, its output travels in the same rsync as the
 rasters (which ``publish`` sends before the pyramids), and a failure in it is
-worth discovering before a night of rendering rather than after.
+worth discovering before a night of rendering rather than after. The cadastre
+sits there for the same reason: minutes of network in front of an hour of
+render, where a dead WFS costs nothing but its own step.
 
 Publishing is not part of what runs unattended. The chain stops in front of it
 and leaves the step pending, because the thing worth automating is building a
@@ -32,7 +34,8 @@ from shade_core.config import CityConfig, load_city
 from shade_pipeline.area import plan_city
 from shade_pipeline.basemap import DEFAULT_MARGIN_M, build_basemap, ensure_assets
 from shade_pipeline.build import ARTIFACT_VERSION, build_city
-from shade_pipeline.cadastre import CadastreSource
+from shade_pipeline.cadastre import WINDOW_M, CadastreSource
+from shade_pipeline.cadastre_layer import write_cadastre_layer
 from shade_pipeline.events import JsonlSink, emit
 from shade_pipeline.footprints import OsmnxFootprintSource
 from shade_pipeline.graph import DEFAULT_SPACING_M, build_graph
@@ -54,11 +57,11 @@ from shade_pipeline.trees import WfsTreeSource
 # names -- the console's first table, `status` -- should not have to import the
 # geospatial stack to get them.
 
-OPTIONAL: frozenset[str] = frozenset({"basemap", "graph"})
+OPTIONAL: frozenset[str] = frozenset({"basemap", "graph", "cadastre"})
 """Steps whose failure is worth recording and not worth stopping for.
 
-Both are things a city can be built without, and both need the network at a
-moment when nothing else does. ``CityRegistry.load`` treats a missing pedestrian
+All three are things a city can be built without, and all three need the
+network at a moment when nothing else does. ``CityRegistry.load`` treats a missing pedestrian
 graph as an ordinary state and answers 503 for routes, so a city whose walk
 network OSM does not have -- or whose Overpass call timed out -- still has a
 perfectly good shade map. The basemap is a download from a third party with a
@@ -67,7 +70,9 @@ would be absurd.
 
 Optional here, and refused by ``publish``: the failure is recorded, the build
 carries on, and the city does not reach a browser without a backdrop. That pair
-is the whole design -- see :func:`shade_pipeline.publish.check_ready`.
+is the whole design -- see :func:`shade_pipeline.publish.check_ready`. The
+cadastre is the exception on the second half: it is a drawing the viewer can
+do without ([[ADR-030]]), so ``publish`` notes its absence instead of refusing.
 """
 
 
@@ -116,10 +121,11 @@ class ChainOptions:
     declutter: bool = True
     """Take cables and awnings out of the DSM before the sweep ([[ADR-022]])."""
     cadastre: bool = True
-    """Draw the registered footprints beside ours ([[ADR-030]]), if the WFS answers.
+    """Run the ``cadastre`` step: the registered footprints beside ours ([[ADR-030]]).
 
     A drawing and only a drawing: it never reaches a raster, so turning it off
-    changes what the viewer can show and nothing the engine computes.
+    changes what the viewer can show and nothing the engine computes. Off, the
+    step is skipped and left pending, which is what ``status`` then says.
     """
     cache_dir: Path | None = None
     """Where LiDAR is downloaded to. None means ``data/lidar/<city>``."""
@@ -268,6 +274,10 @@ def run_chain(
             )
         if status is StepStatus.STALE:
             echo(f"{step}: redoing it, {state.stale_reason(step)}")
+        if step == "cadastre" and not options.cadastre:
+            echo("cadastre: skipped (--no-cadastre); it stays pending")
+            outcomes.append(StepOutcome(step, StepStatus.PENDING, "skipped"))
+            continue
         if step == "publish":
             # The gate. Reached only when the caller asked for it explicitly.
             echo("publish: waiting for your go-ahead; run shade-engine publish when ready")
@@ -366,7 +376,7 @@ def _run_step(
                 footprints=OsmnxFootprintSource() if options.footprints else None,
                 trees=trees,
                 declutter=options.declutter,
-                events=_sink_of(state, "build"),
+                events=sink_of(state, "build"),
             )
         return str(out)
 
@@ -380,6 +390,20 @@ def _run_step(
             )
         return str(out)
 
+    if step == "cadastre":
+        _require_artifacts(artifact_dir, "cadastre")
+        with step_scope(state, "cadastre", {"window_m": WINDOW_M}) as say:
+            result = write_cadastre_layer(
+                config,
+                artifact_dir,
+                CadastreSource(),
+                progress=say,
+                events=sink_of(state, "cadastre"),
+            )
+        return (
+            f"{len(result.polygons)} footprints from {result.answered} of {result.windows} windows"
+        )
+
     if step == "tiles":
         _require_artifacts(artifact_dir, "tiles")
         instants = options.instants
@@ -391,7 +415,6 @@ def _run_step(
             "max_zoom": options.max_zoom,
             "instants": len(instants),
             "resume": options.resume,
-            "cadastre": options.cadastre,
         }
         with step_scope(state, "tiles", params) as say:
             out = build_tiles(
@@ -402,21 +425,21 @@ def _run_step(
                 max_zoom=options.max_zoom,
                 workers=options.workers,
                 resume=options.resume,
-                cadastre=CadastreSource() if options.cadastre else None,
                 progress=say,
-                events=_sink_of(state, "tiles"),
+                events=sink_of(state, "tiles"),
             )
         return str(out)
 
     raise ChainError(f"unknown step {step!r}")
 
 
-def _sink_of(state: RunState, step: str) -> JsonlSink:
+def sink_of(state: RunState, step: str) -> JsonlSink:
     """The events file the bracket just opened, reopened for the phase to append to.
 
     Two handles on one file rather than threading the sink through the context
     manager's yield: they only ever append whole flushed lines, and the reader
-    skips anything partial.
+    skips anything partial. Public for the same reason :func:`step_scope` is:
+    a standalone command that brackets a step wants the same events file.
     """
     recorded = state.record(step).events
     assert recorded is not None  # begin() always sets it

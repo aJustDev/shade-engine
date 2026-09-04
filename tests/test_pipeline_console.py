@@ -132,6 +132,7 @@ def test_the_city_list_shows_a_row_per_city_and_a_column_per_step(workspace: Pat
         "basemap",
         "build",
         "graph",
+        "cadastre",
         "tiles",
         "publish",
         "served",

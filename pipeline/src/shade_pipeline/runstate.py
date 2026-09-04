@@ -73,6 +73,7 @@ DEPENDS_ON: dict[str, tuple[str, ...]] = {
     "basemap": (),
     "build": (),
     "graph": ("build",),
+    "cadastre": ("build",),
     "tiles": ("build",),
     "publish": ("basemap", "build", "tiles"),
 }
@@ -88,6 +89,12 @@ is caught by the digest instead, which applies to every step at once.
 by bbox, so a rebuild of the rasters leaves it perfectly valid and a change to
 the bbox invalidates it through the digest, like everything else. ``publish``
 depends on it because publishing is what puts it in front of somebody.
+
+``cadastre`` reads only the bbox too, but it writes *into* ``tiles/``, which a
+rebuild recreates, so it is computed from ``build`` for the same practical
+reason ``tiles`` is. ``publish`` does not depend on it: the layer is a second
+opinion the viewer can do without, and ``check_ready`` says so with a note
+rather than a refusal.
 """
 
 
@@ -111,17 +118,17 @@ what ``DEPENDS_ON`` already catches when ``build`` runs again. Adding them here
 would report four stale steps where there is one thing to redo.
 """
 
-CHAIN: tuple[str, ...] = ("area", "basemap", "build", "graph", "tiles", "publish")
+CHAIN: tuple[str, ...] = ("area", "basemap", "build", "graph", "cadastre", "tiles", "publish")
 """The order steps run in. ``publish`` is in the chain but gated.
 
 Here and not in :mod:`shade_pipeline.runner`, which is where it used to live and
 which is where it is *used*: naming the steps and running them are different
 weights. Importing ``runner`` pulls in pyproj, shapely and rasterio -- close to
-a second -- and the console needs nothing more than these six strings to draw
+a second -- and the console needs nothing more than these seven strings to draw
 its first table. ``runner`` re-exports both names, so nothing else changed.
 """
 
-UNATTENDED: tuple[str, ...] = ("area", "basemap", "build", "graph", "tiles")
+UNATTENDED: tuple[str, ...] = ("area", "basemap", "build", "graph", "cadastre", "tiles")
 """How far ``run`` goes on its own."""
 
 

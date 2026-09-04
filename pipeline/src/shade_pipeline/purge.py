@@ -31,7 +31,7 @@ from pathlib import Path
 from shade_pipeline.progress import format_bytes
 from shade_pipeline.runstate import RunState, StepStatus
 
-PURGED_STEPS: tuple[str, ...] = ("basemap", "build", "graph", "tiles")
+PURGED_STEPS: tuple[str, ...] = ("basemap", "build", "graph", "cadastre", "tiles")
 """The steps whose product lives in the artifact directory.
 
 Not ``publish``: the server goes on serving what it was given, and moving that

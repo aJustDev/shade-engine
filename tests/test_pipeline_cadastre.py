@@ -17,6 +17,7 @@ from shade_pipeline.cadastre import (
     _buildings,
     _windows,
 )
+from shade_pipeline.events import Event
 
 # Verbatim from the service, over Montalban de Cordoba: two nested namespaces,
 # the geometry three levels down, and coordinates as easting/northing because
@@ -242,3 +243,96 @@ def test_a_crs_the_service_cannot_be_asked_for_says_so(tmp_path: Path) -> None:
 
     with pytest.raises(CadastreError, match="not an EPSG code"):
         source._download((0.0, 0.0, 10.0, 10.0), "ETRS89 / UTM 30N")
+
+
+def test_the_report_counts_what_each_window_did(tmp_path: Path) -> None:
+    """A layer with holes has to say so: from the outside it looks complete.
+
+    Four windows: one refused by the service, one answered from disk, two
+    fetched. The polygons are the same as before; what is new is that the
+    numbers travel with them.
+    """
+    good = _collection(_square("ES.SDGC.BU.A", 10.0, 10.0))
+    (tmp_path / "bu-building-EPSG-25830-0-0-400-400.gml").write_bytes(
+        _collection(_square("ES.SDGC.BU.CACHED", 10.0, 10.0))
+    )
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("bbox", "").startswith("0.0,400.0,"):
+            return httpx.Response(200, content=BBOX_EXCEEDED)
+        return httpx.Response(200, content=good)
+
+    source = CadastreSource(
+        cache_dir=tmp_path,
+        window_m=400.0,
+        client=httpx.Client(transport=httpx.MockTransport(answer)),
+    )
+    lines: list[str] = []
+
+    report = source.fetch_report((0.0, 0.0, 800.0, 800.0), "EPSG:25830", progress=lines.append)
+
+    assert (report.windows, report.fetched, report.cached, report.failed) == (4, 2, 1, 1)
+    assert report.answered == 3
+    assert len(report.failures) == 1
+    assert "Area of extension out of limits" in report.failures[0]
+    assert len(report.polygons) == 2
+    assert sum("failed:" in line for line in lines) == 1
+    assert sum("(cached)" in line for line in lines) == 1
+    assert lines[0].startswith("cadastre [1/4]")
+
+
+def test_a_transport_failure_is_retried_once_and_a_refusal_is_not(tmp_path: Path) -> None:
+    """The network gets a second chance; the service's own answer does not.
+
+    A timeout on a bad afternoon is worth one more try. ``Area of extension out
+    of limits`` is the same answer every time, so asking again only doubles
+    the wait -- and doubles the calls the cache test above pins.
+    """
+    good = _collection(_square("ES.SDGC.BU.A", 10.0, 10.0))
+    calls = {"n": 0}
+
+    def flaky(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ReadTimeout("stalled")
+        return httpx.Response(200, content=good)
+
+    source = CadastreSource(
+        cache_dir=tmp_path, client=httpx.Client(transport=httpx.MockTransport(flaky))
+    )
+    report = source.fetch_report((0.0, 0.0, 400.0, 400.0), "EPSG:25830")
+    assert (report.fetched, report.failed, calls["n"]) == (1, 0, 2)
+
+    calls["n"] = 0
+
+    def always_stalled(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        raise httpx.ReadTimeout("stalled")
+
+    source = CadastreSource(
+        cache_dir=tmp_path / "again",
+        client=httpx.Client(transport=httpx.MockTransport(always_stalled)),
+    )
+    report = source.fetch_report((0.0, 0.0, 400.0, 400.0), "EPSG:25830")
+    assert (report.fetched, report.failed, calls["n"]) == (0, 1, 2)
+    assert "ReadTimeout" in report.failures[0]
+
+
+def test_every_window_emits_a_progress_event(tmp_path: Path) -> None:
+    """What the console draws its bar from: ``done`` and ``total`` per window."""
+    good = _collection(_square("ES.SDGC.BU.A", 10.0, 10.0))
+    source = CadastreSource(
+        cache_dir=tmp_path,
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=good))
+        ),
+    )
+    events: list[Event] = []
+
+    source.fetch_report((0.0, 0.0, 1000.0, 500.0), "EPSG:25830", events=events.append)
+
+    assert [(event.kind, event.payload["done"], event.payload["total"]) for event in events] == [
+        ("window", 1, 2),
+        ("window", 2, 2),
+    ]
+    assert all(event.step == "cadastre" for event in events)

@@ -39,7 +39,8 @@ from shade_pipeline.basemap import (
 )
 from shade_pipeline.budget import MemoryBudgetError, cpu_budget
 from shade_pipeline.build import ARTIFACT_VERSION, build_city
-from shade_pipeline.cadastre import CadastreSource
+from shade_pipeline.cadastre import WINDOW_M, CadastreError, CadastreSource
+from shade_pipeline.cadastre_layer import write_cadastre_layer
 from shade_pipeline.canopy import CANOPY_MIN_HEIGHT_M, CANOPY_SIEVE_PX, derive_canopy
 from shade_pipeline.cnig import CnigError, CnigSource
 from shade_pipeline.deployed import survey
@@ -74,6 +75,7 @@ from shade_pipeline.runner import (
     ChainError,
     ChainOptions,
     run_chain,
+    sink_of,
     step_scope,
     steps_between,
 )
@@ -181,7 +183,7 @@ def run(
         bool,
         typer.Option(
             "--cadastre/--no-cadastre",
-            help="Draw the registered footprints beside ours (ADR-030; needs the Catastro WFS)",
+            help="Run the cadastre step: registered footprints beside ours (ADR-030)",
         ),
     ] = True,
     detach: Annotated[
@@ -1016,19 +1018,16 @@ def tiles(
             help="Keep units already rendered from these artifacts and this zoom range",
         ),
     ] = False,
-    cadastre: Annotated[
-        bool,
-        typer.Option(
-            "--cadastre/--no-cadastre",
-            help="Fetch registered footprints from the Catastro WFS as a second outline layer",
-        ),
-    ] = True,
     cities_dir: Annotated[Path, typer.Option(help="Directory holding <city>.yaml configs")] = Path(
         "cities"
     ),
     output_root: Annotated[Path, typer.Option(help="Artifact output root")] = Path("data/cities"),
 ) -> None:
-    """Render CITY's per-instant shade overlay PMTiles plus their index manifest."""
+    """Render CITY's per-instant shade overlay PMTiles plus their index manifest.
+
+    The cadastre layer is not fetched here any more: ``shade-engine cadastre``
+    is its own step, and this render only declares the layer if it is on disk.
+    """
     config = load_city(cities_dir / f"{city}.yaml")
     artifact_dir = output_root / config.id / ARTIFACT_VERSION
     if not (artifact_dir / METADATA_FILENAME).exists():
@@ -1057,7 +1056,6 @@ def tiles(
             max_zoom=max_zoom,
             workers=workers,
             resume=resume,
-            cadastre=CadastreSource() if cadastre else None,
             progress=typer.echo,
         )
     except ValueError as exc:
@@ -1143,6 +1141,52 @@ def basemap(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
     state.complete("basemap", digest=config_digest(cities_dir, city))
+
+
+@app.command()
+def cadastre(
+    city: str,
+    cities_dir: Annotated[Path, typer.Option(help="Directory holding <city>.yaml configs")] = Path(
+        "cities"
+    ),
+    output_root: Annotated[Path, typer.Option(help="Artifact output root")] = Path("data/cities"),
+    data_root: Annotated[Path, typer.Option(help="Where run state and logs live")] = Path("data"),
+) -> None:
+    """Fetch CITY's registered footprints from the Catastro WFS as a second outline layer.
+
+    Also part of ``run``, between ``graph`` and ``tiles``. On its own for the
+    city whose pyramid was rendered while the service was unreachable: the
+    layer is written next to the tiles and the manifest is patched to declare
+    it, with nothing re-rendered. A window the service refuses is skipped and
+    counted; a service that answers nothing fails the step, so it is retried
+    rather than remembered as "nothing here".
+    """
+    config = load_city(cities_dir / f"{city}.yaml")
+    artifact_dir = output_root / config.id / ARTIFACT_VERSION
+    if not (artifact_dir / METADATA_FILENAME).exists():
+        typer.echo(
+            f"error: no artifacts under {artifact_dir}; run shade-engine build first", err=True
+        )
+        raise typer.Exit(1)
+    state = RunState.open(city, cities_dir=cities_dir, data_root=data_root)
+    try:
+        with step_scope(state, "cadastre", {"window_m": WINDOW_M}) as say:
+
+            def report(message: str) -> None:
+                say(message)
+                typer.echo(message)
+
+            write_cadastre_layer(
+                config,
+                artifact_dir,
+                CadastreSource(),
+                progress=report,
+                events=sink_of(state, "cadastre"),
+            )
+    except CadastreError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    state.complete("cadastre", digest=config_digest(cities_dir, city))
 
 
 @app.command()

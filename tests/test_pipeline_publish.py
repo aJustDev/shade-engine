@@ -22,6 +22,8 @@ import pytest
 from conftest import CUBE_CITY
 from shade_core.artifacts import COVERAGE_FILENAME, METADATA_FILENAME
 from shade_pipeline.basemap import declare_in_manifest
+from shade_pipeline.cadastre import CADASTRE_FILENAME, CADASTRE_SUMMARY_FILENAME
+from shade_pipeline.cadastre_layer import declare_in_manifest as cadastre_declare
 from shade_pipeline.publish import (
     KEEP_ROLLBACKS,
     Command,
@@ -354,6 +356,28 @@ def test_check_ready_reports_what_it_saw(publishable: Path) -> None:
     assert any("instants" in note for note in notes)
     manifest = json.loads((publishable / "tiles" / MANIFEST_FILENAME).read_text(encoding="utf-8"))
     assert manifest["city"] == CUBE_CITY.id
+
+
+def test_a_missing_cadastre_layer_is_a_note_and_not_a_refusal(publishable: Path) -> None:
+    """The layer is a second opinion the viewer can do without (ADR-030)."""
+    notes = check_ready(CUBE_CITY, publishable)
+
+    assert any("no cadastre layer" in note and "--only cadastre" in note for note in notes)
+
+
+def test_a_cadastre_layer_with_holes_says_how_many(publishable: Path) -> None:
+    """A GeoJSON missing a third of its windows looks complete from outside."""
+    tiles_dir = publishable / "tiles"
+    (tiles_dir / CADASTRE_FILENAME).write_text('{"type": "FeatureCollection", "features": []}')
+    (tiles_dir / CADASTRE_SUMMARY_FILENAME).write_text(
+        json.dumps({"windows": 9, "fetched": 6, "cached": 0, "failed": 3, "buildings": 40})
+    )
+    cadastre_declare(tiles_dir)
+
+    notes = check_ready(CUBE_CITY, publishable)
+
+    assert any("missing 3 of 9 windows" in note for note in notes)
+    assert not any("no cadastre layer" in note for note in notes)
 
 
 def test_every_command_is_printable(publishable: Path) -> None:

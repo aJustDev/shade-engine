@@ -28,7 +28,7 @@ CONFIG = {
 
 @pytest.fixture
 def city(tmp_path: Path) -> Path:
-    """A city with artifacts, a LiDAR cache and four finished steps."""
+    """A city with artifacts, a LiDAR cache and five finished steps."""
     (tmp_path / "cities").mkdir()
     (tmp_path / "cities" / "cube.yaml").write_text(yaml.safe_dump(CONFIG), encoding="utf-8")
 
@@ -43,7 +43,7 @@ def city(tmp_path: Path) -> Path:
     (cache / "one.laz").write_bytes(b"x" * 8192)
 
     state = _state(tmp_path)
-    for step in ("basemap", "build", "graph", "tiles"):
+    for step in PURGED_STEPS:
         log, events = state.paths_for(step)
         state.begin(step, log=log, events=events)
         state.complete(step)

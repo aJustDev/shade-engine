@@ -125,7 +125,7 @@ def _tail_events(path: Path) -> list[Event]:
     return events
 
 
-PROGRESS_LABELS = {"tile": "sweep tiles", "unit": "render units"}
+PROGRESS_LABELS = {"tile": "sweep tiles", "unit": "render units", "window": "cadastre windows"}
 """Event kinds that carry a count, and what that count is of."""
 
 
