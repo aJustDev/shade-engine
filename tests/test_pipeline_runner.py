@@ -468,10 +468,61 @@ def test_every_chain_switch_is_reachable_from_the_command_line() -> None:
     something the standalone command did not. Checking the two lists against
     each other costs nothing and catches the fourth one before it ships.
     """
-    switches = {field.name for field in fields(ChainOptions) if field.type in (bool, "bool")}
+    # Every field, not just the booleans: the sweep's `workers` was an int, and
+    # an int-only regression would have walked straight past a bool-only check.
+    # The two that legitimately have no option are named, so a third one has
+    # to be argued for here rather than forgotten.
+    internal = {"instants", "spacing_m"}
+    switches = {field.name for field in fields(ChainOptions)} - internal
     exposed = set(inspect.signature(cli.run).parameters)
 
     assert switches <= exposed, f"not reachable from `shade-engine run`: {switches - exposed}"
+
+
+def test_each_phase_gets_its_own_worker_count(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sweep is bound by cores and the render by memory: two numbers.
+
+    One knob for both made the tighter one -- always the render -- throttle the
+    sweep: Cordoba would have swept on 2 workers with 45 that fit. `--workers`
+    stays as the shorthand for both when neither is named.
+    """
+    sweeps: list[HorizonParams] = []
+    renders: list[int] = []
+
+    def spy_build(
+        config: object, source: object, root: Path, sweep: HorizonParams, **kw: object
+    ) -> Path:
+        sweeps.append(sweep)
+        return root
+
+    def spy_tiles(config: object, artifact_dir: Path, instants: object, **kw: object) -> Path:
+        renders.append(int(kw["workers"]))  # type: ignore[call-overload]
+        return artifact_dir
+
+    monkeypatch.setattr("shade_pipeline.runner.build_city", spy_build)
+    monkeypatch.setattr("shade_pipeline.runner.build_tiles", spy_tiles)
+    monkeypatch.setattr("shade_pipeline.runner._require_artifacts", lambda *_args: None)
+
+    run_chain(
+        "cube",
+        steps=("build", "tiles"),
+        options=_options(workspace, workers=2, sweep_workers=12, tile_workers=3),
+        source=_source(workspace),  # type: ignore[arg-type]
+    )
+    run_chain(
+        "cube",
+        steps=("build", "tiles"),
+        options=_options(workspace, workers=2, force=True),
+        source=_source(workspace),  # type: ignore[arg-type]
+    )
+
+    assert [sweep.workers for sweep in sweeps] == [12, 2]
+    assert renders == [3, 2]
+    state = RunState.open("cube", cities_dir=workspace / "cities", data_root=workspace / "data")
+    assert state.record("build").params["workers"] == 2
+    assert state.record("tiles").params["workers"] == 2
 
 
 def test_a_build_with_no_network_is_still_one_flag_away(

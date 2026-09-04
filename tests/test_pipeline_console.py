@@ -53,6 +53,8 @@ from shade_pipeline.console.jobs import progress_of
 from shade_pipeline.console.launch import (
     LaunchScreen,
     defaults_for,
+    suggested_sweep_workers,
+    suggested_tile_workers,
     suggested_workers,
     to_argv,
 )
@@ -240,25 +242,39 @@ def test_a_step_recorded_by_another_process_shows_up(workspace: Path) -> None:
 
 
 def test_the_launch_dialog_proposes_workers_that_actually_fit() -> None:
-    """The tile phase is bound by memory, so proposing every core proposes a refusal."""
-    assert suggested_workers(CUBE_CITY) >= 1
+    """Two numbers now, one per ceiling: the tile phase is bound by memory, the
+    sweep by cores, and one number for both throttled the sweep with the
+    render's budget (Cordoba: 2 proposed, 45 sweep workers fit)."""
+    assert suggested_tile_workers(CUBE_CITY) >= 1
+    assert suggested_sweep_workers() >= suggested_tile_workers(CUBE_CITY)
+    assert suggested_workers(CUBE_CITY) == suggested_tile_workers(CUBE_CITY)
 
 
 def test_the_launch_dialog_remembers_what_was_chosen_last_time() -> None:
     fresh = defaults_for(CUBE_CITY, {})
-    remembered = defaults_for(CUBE_CITY, {"workers": 3, "max_zoom": 17, "force": True})
+    remembered = defaults_for(
+        CUBE_CITY, {"sweep_workers": 12, "tile_workers": 3, "max_zoom": 17, "force": True}
+    )
 
-    assert remembered["workers"] == 3
+    assert (remembered["sweep_workers"], remembered["tile_workers"]) == (12, 3)
     assert remembered["max_zoom"] == 17
     assert remembered["force"] is True
     assert remembered["tile_size"] == fresh["tile_size"], "untouched options keep their default"
+
+
+def test_a_state_file_from_before_the_split_still_fills_both_numbers() -> None:
+    """`workers` alone was the tile number, the tighter one: it stands in for both."""
+    remembered = defaults_for(CUBE_CITY, {"workers": 3})
+
+    assert (remembered["sweep_workers"], remembered["tile_workers"]) == (3, 3)
 
 
 def test_the_dialog_options_become_the_command_line(tmp_path: Path) -> None:
     argv = to_argv(
         "cube",
         {
-            "workers": 5,
+            "sweep_workers": 12,
+            "tile_workers": 5,
             "tile_size": 256,
             "min_zoom": 12,
             "max_zoom": 19,
@@ -274,7 +290,9 @@ def test_the_dialog_options_become_the_command_line(tmp_path: Path) -> None:
     )
 
     assert argv[:2] == ["run", "cube"]
-    assert argv[argv.index("--workers") + 1] == "5"
+    assert argv[argv.index("--sweep-workers") + 1] == "12"
+    assert argv[argv.index("--tile-workers") + 1] == "5"
+    assert "--workers" not in argv
     assert argv[argv.index("--from") + 1] == "build"
     assert argv[argv.index("--to") + 1] == "tiles"
     assert argv[argv.index("--cache-dir") + 1] == "data/lidar/montilla"
@@ -364,14 +382,14 @@ def test_the_switches_round_trip_through_the_dialog(workspace: Path) -> None:
         screen = app.screen
         assert isinstance(screen, LaunchScreen)
         screen.query_one("#force", Switch).value = True
-        screen.query_one("#workers", Input).value = "3"
+        screen.query_one("#tile_workers", Input).value = "3"
         await pilot.pause()
         collected.update(screen._collect() or {})
 
     drive(app, scenario)
 
     assert collected["force"] is True
-    assert collected["workers"] == 3
+    assert collected["tile_workers"] == 3
 
 
 def test_the_dialog_refuses_an_impossible_zoom_range(workspace: Path) -> None:

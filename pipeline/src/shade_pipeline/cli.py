@@ -147,6 +147,22 @@ def run(
     workers: Annotated[
         int, typer.Option(min=1, help="Processes for the sweep and the tile render")
     ] = 1,
+    sweep_workers: Annotated[
+        int | None,
+        typer.Option(
+            "--sweep-workers",
+            min=1,
+            help="Processes for the horizon sweep (bound by cores); default: --workers",
+        ),
+    ] = None,
+    tile_workers: Annotated[
+        int | None,
+        typer.Option(
+            "--tile-workers",
+            min=1,
+            help="Processes for the tile render (bound by memory); default: --workers",
+        ),
+    ] = None,
     tile_size: Annotated[int, typer.Option(help="Horizon sweep tile size, pixels")] = 512,
     min_zoom: Annotated[int, typer.Option(help="Web Mercator min zoom")] = DEFAULT_MIN_ZOOM,
     max_zoom: Annotated[int, typer.Option(help="Web Mercator max zoom")] = DEFAULT_MAX_ZOOM,
@@ -237,6 +253,8 @@ def run(
         output_root=output_root,
         data_root=data_root,
         workers=workers,
+        sweep_workers=sweep_workers,
+        tile_workers=tile_workers,
         tile_size=tile_size,
         min_zoom=min_zoom,
         max_zoom=max_zoom,

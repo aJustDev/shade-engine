@@ -23,7 +23,7 @@ from shade_pipeline.grid import grid_shape
 from shade_pipeline.runstate import CHAIN, UNATTENDED
 from shade_pipeline.tiles import DEFAULT_MAX_ZOOM, DEFAULT_MIN_ZOOM
 
-NUMBERS = ("workers", "tile_size", "min_zoom", "max_zoom")
+NUMBERS = ("sweep_workers", "tile_workers", "tile_size", "min_zoom", "max_zoom")
 FLAGS = ("resume", "force")
 """The two switches, and neither of them is "start over".
 
@@ -39,34 +39,42 @@ the city screen, or ``shade-engine purge``.
 """
 
 
-def suggested_workers(config: CityConfig) -> int:
+def suggested_sweep_workers() -> int:
+    """Every core but one, which is what the sweep is bound by.
+
+    A sweep worker holds one tile -- tens of MiB whatever the city -- so memory
+    never decides this number; ``cpu_budget`` does, less the core that keeps the
+    machine usable for the hours this runs. Hyperthreads count: the bench of
+    2026-09-04 gives them a quarter of a core each, cheap but not nothing.
+    """
+    return max(1, cpu_budget() - 1)
+
+
+def suggested_tile_workers(config: CityConfig) -> int:
     """Cores worth using, capped by how many render workers this machine holds.
 
     The tile phase is bound by memory and not by cores -- one worker holds
     whole-raster arrays for an instant -- so proposing ``cpu_budget()`` would
-    routinely propose a number ``build_tiles`` then rejects. One core is left
-    free so the machine stays usable during the hours this runs.
-
-    This number now reaches the sweep as well, which it did not before, and the
-    tile budget is still the tighter of the two: the sweep is bound *per tile*
-    (125.4 MiB at 64 sectors and tile 512, so 45 workers fit on this machine
-    whatever the city) while the render is bound by the whole raster (410.8 MiB
-    for Montalban, 2.7 GiB for Cordoba: 13 workers and 2). So the proposal is
-    always valid for both -- and for a big city it is the render that decides
-    it, which leaves the sweep running with fewer processes than it could hold.
-    Splitting the two would be a knob per phase, and that is a decision, not a
-    fix.
+    routinely propose a number ``build_tiles`` then rejects. This used to be
+    the one number for both phases, and it throttled the sweep: for Cordoba it
+    proposed 2 where 45 sweep workers fit. Now each phase gets its own.
     """
     rows, cols = grid_shape(config.bbox, config.resolution_m)
     fits = workers_that_fit(estimate_tiles_worker_bytes(rows, cols))
-    cores = max(1, cpu_budget() - 1)
+    cores = suggested_sweep_workers()
     return max(1, min(cores, fits)) if fits is not None else cores
+
+
+def suggested_workers(config: CityConfig) -> int:
+    """The single number of before: the tighter of the two. Kept for callers."""
+    return suggested_tile_workers(config)
 
 
 def defaults_for(config: CityConfig, remembered: dict[str, Any]) -> dict[str, Any]:
     """Last time's choices for this city, or a sensible first proposal."""
     base: dict[str, Any] = {
-        "workers": suggested_workers(config),
+        "sweep_workers": suggested_sweep_workers(),
+        "tile_workers": suggested_tile_workers(config),
         "tile_size": 512,
         "min_zoom": DEFAULT_MIN_ZOOM,
         "max_zoom": DEFAULT_MAX_ZOOM,
@@ -76,6 +84,10 @@ def defaults_for(config: CityConfig, remembered: dict[str, Any]) -> dict[str, An
         "resume": True,
         "force": False,
     }
+    # A state file from before the split remembers one `workers`: it was the
+    # tile number (the tighter one), so it stands in for both.
+    if "workers" in remembered and "sweep_workers" not in remembered:
+        base["sweep_workers"] = base["tile_workers"] = remembered["workers"]
     base.update({key: value for key, value in remembered.items() if key in base})
     return base
 
@@ -111,7 +123,7 @@ class LaunchScreen(ModalScreen[dict[str, Any] | None]):
             yield Static(
                 "remembered from last time"
                 if self.remembered
-                else "first run: workers is what fits in memory, not just what has cores",
+                else "first run: sweep workers by cores, tile workers by what fits in memory",
                 id="hint",
             )
             with Grid():
@@ -192,8 +204,10 @@ def to_argv(
     argv = [
         "run",
         city,
-        "--workers",
-        str(options["workers"]),
+        "--sweep-workers",
+        str(options["sweep_workers"]),
+        "--tile-workers",
+        str(options["tile_workers"]),
         "--tile-size",
         str(options["tile_size"]),
         "--min-zoom",

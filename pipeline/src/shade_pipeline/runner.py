@@ -114,6 +114,19 @@ class ChainOptions:
     output_root: Path = Path("data/cities")
     data_root: Path = Path("data")
     workers: int = 1
+    """The shorthand: both pools, when neither is named below."""
+    sweep_workers: int | None = None
+    """Processes for the horizon sweep, bound by cores; ``workers`` if unset."""
+    tile_workers: int | None = None
+    """Processes for the tile render, bound by memory; ``workers`` if unset.
+
+    Two numbers because the two ceilings are different things: a sweep worker
+    holds one tile (tens of MiB) and wants every core, a render worker holds
+    one instant of the whole raster (1.7 GiB in Montilla, 3 in Cordoba) and
+    runs out of memory long before it runs out of cores. One knob for both made
+    the tighter of the two -- always the render -- throttle the sweep: Cordoba
+    would have swept on 2 workers with 45 that fit.
+    """
     tile_size: int = 512
     min_zoom: int = DEFAULT_MIN_ZOOM
     max_zoom: int = DEFAULT_MAX_ZOOM
@@ -149,6 +162,14 @@ class ChainOptions:
     def lidar_cache(self, city_id: str) -> Path:
         return self.cache_dir if self.cache_dir is not None else Path("data/lidar") / city_id
 
+    @property
+    def sweep_pool(self) -> int:
+        return self.sweep_workers if self.sweep_workers is not None else self.workers
+
+    @property
+    def tile_pool(self) -> int:
+        return self.tile_workers if self.tile_workers is not None else self.workers
+
 
 def steps_between(first: str | None, last: str | None) -> tuple[str, ...]:
     """The slice of the chain from ``first`` to ``last``, both inclusive."""
@@ -179,7 +200,7 @@ def preflight(config: CityConfig, options: ChainOptions) -> list[str]:
     plan = plan_city(
         config,
         tile_size=options.tile_size,
-        workers=options.workers,
+        workers=options.sweep_pool,
         cache_dir=options.lidar_cache(config.id),
         config_path=options.cities_dir / f"{config.id}.yaml",
     )
@@ -216,6 +237,20 @@ def preflight(config: CityConfig, options: ChainOptions) -> list[str]:
         raise ChainError(
             f"one horizon-sweep worker needs {format_bytes(plan.sweep_worker_bytes)} and "
             f"this machine cannot give it; try a smaller --tile-size"
+        )
+    # Each pool against its own ceiling, before either phase starts. The phases
+    # refuse too, but the render refuses after the hours of sweeping.
+    if options.tile_pool > plan.tiles_workers_fit:
+        raise ChainError(
+            f"{options.tile_pool} tile workers asked for and {plan.tiles_workers_fit} fit "
+            f"({format_bytes(plan.tiles_worker_bytes)} each); --tile-workers "
+            f"{plan.tiles_workers_fit} at most"
+        )
+    if plan.sweep_workers_fit is not None and options.sweep_pool > plan.sweep_workers_fit:
+        raise ChainError(
+            f"{options.sweep_pool} sweep workers asked for and {plan.sweep_workers_fit} fit "
+            f"({format_bytes(plan.sweep_worker_bytes)} each at tile {options.tile_size}); "
+            f"--sweep-workers {plan.sweep_workers_fit} at most, or a smaller --tile-size"
         )
     return notes
 
@@ -365,7 +400,7 @@ def _run_step(
             max_distance_m=config.horizon_max_distance_m,
             observer_height_m=config.observer_height_m,
             tile_size=options.tile_size,
-            workers=options.workers,
+            workers=options.sweep_pool,
         )
         # Same three sources the standalone command builds (`cli.build`), and
         # built here for the same reason the params are: a chain that quietly
@@ -426,7 +461,7 @@ def _run_step(
         if instants is None:
             instants = season_preset_instants(ZoneInfo(config.timezone))
         params = {
-            "workers": options.workers,
+            "workers": options.tile_pool,
             "min_zoom": options.min_zoom,
             "max_zoom": options.max_zoom,
             "instants": len(instants),
@@ -439,7 +474,7 @@ def _run_step(
                 instants,
                 min_zoom=options.min_zoom,
                 max_zoom=options.max_zoom,
-                workers=options.workers,
+                workers=options.tile_pool,
                 resume=options.resume,
                 progress=say,
                 events=sink_of(state, "tiles"),
