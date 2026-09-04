@@ -74,6 +74,7 @@ from shade_pipeline.recolor import PALETTES, recolor_city
 from shade_pipeline.runner import (
     ChainError,
     ChainOptions,
+    ChainStopped,
     run_chain,
     sink_of,
     step_scope,
@@ -88,6 +89,7 @@ from shade_pipeline.runstate import (
     config_digest,
 )
 from shade_pipeline.sources import CoverageError, LidarSource, LocalDirectory
+from shade_pipeline.stop import find_running, stop_step
 from shade_pipeline.tiles import (
     BASEMAP_FILENAME,
     DEFAULT_MAX_ZOOM,
@@ -246,6 +248,17 @@ def run(
         cadastre=cadastre,
     )
     typer.echo(f"{city}: {' -> '.join(steps)}")
+
+    # SIGTERM is how the console (and `shade-engine stop`) stops a chain, and
+    # the default action would kill this process without unwinding: the step
+    # would stay "running" with a dead pid behind it, no reason and no line in
+    # its history. Raised as ChainStopped, it lands in step_scope like any other
+    # failure and the record says who did it. One shot, like preview's.
+    def stop(*_: object) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise ChainStopped
+
+    signal.signal(signal.SIGTERM, stop)
     try:
         outcomes = run_chain(
             city,
@@ -257,6 +270,9 @@ def run(
             ),
             progress=typer.echo,
         )
+    except ChainStopped as exc:
+        typer.echo(f"{city}: {exc}")
+        raise typer.Exit(130) from exc
     except (ChainError, CoverageError, CnigError, MemoryBudgetError, VerificationError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -688,6 +704,38 @@ def logs(
     if lines > 0:
         text = "\n".join(text.splitlines()[-lines:])
     typer.echo(text)
+
+
+@app.command()
+def stop(
+    city: str,
+    kill: Annotated[
+        bool,
+        typer.Option("--kill", help="SIGKILL the whole process group instead of asking"),
+    ] = False,
+    cities_dir: Annotated[Path, typer.Option(help="Directory holding <city>.yaml configs")] = Path(
+        "cities"
+    ),
+    data_root: Annotated[Path, typer.Option(help="Where run state and logs live")] = Path("data"),
+) -> None:
+    """Stop the step CITY is running.
+
+    Politely by default: SIGTERM to the supervisor, which records the step as
+    failed with "stopped by the operator" and lets the units in flight finish
+    (a tile unit can take minutes). ``--kill`` is for when that is not answered:
+    SIGKILL to the whole process group, after which the state reads the step as
+    failed with no reason, because there was none written.
+    """
+    state = RunState.open(city, cities_dir=cities_dir, data_root=data_root)
+    running = find_running(state)
+    if running is None:
+        typer.echo(f"{city}: nothing is running")
+        raise typer.Exit(1)
+    try:
+        typer.echo(stop_step(running, kill=kill))
+    except OSError as exc:
+        typer.echo(f"error: could not signal pid {running.pid}: {exc}", err=True)
+        raise typer.Exit(1) from exc
 
 
 @app.command()

@@ -80,6 +80,22 @@ class ChainError(RuntimeError):
     """A step refused to run, or the chain was asked for something impossible."""
 
 
+class ChainStopped(ChainError):
+    """Somebody asked the chain to stop, and it did.
+
+    Raised by the SIGTERM handler ``shade-engine run`` installs, from wherever
+    the main thread happens to be: inside a step, where :func:`step_scope`
+    records it as failed with this sentence and the traceback, or between two,
+    where it just ends the walk. A subclass of :class:`ChainError` so every
+    existing ``except`` still catches it, and its own class so the one that
+    matters -- the optional-step one -- can tell it apart: a stop is never
+    "it is optional, carrying on".
+    """
+
+    def __init__(self, reason: str = "stopped by the operator") -> None:
+        super().__init__(reason)
+
+
 @dataclass(frozen=True)
 class StepOutcome:
     """What one step of a chain run did, for the caller's summary."""
@@ -290,7 +306,7 @@ def run_chain(
                 step, config, state, options, artifact_dir, source, graph_source, echo
             )
         except Exception as error:
-            if step not in OPTIONAL:
+            if step not in OPTIONAL or isinstance(error, ChainStopped):
                 raise
             # step_scope already recorded the failure and kept the log; the chain
             # goes on because nothing downstream needs what this produces.

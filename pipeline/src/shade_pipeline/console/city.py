@@ -13,6 +13,7 @@ moment without touching the work.
 
 import os
 import signal
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -47,9 +48,10 @@ from shade_pipeline.console.jobs import (
 from shade_pipeline.console.utilities import UtilitiesScreen
 from shade_pipeline.console.utilities import to_argv as utility_argv
 from shade_pipeline.preview import DEFAULT_WEB_PORT
-from shade_pipeline.progress import format_bytes
+from shade_pipeline.progress import format_bytes, format_duration
 from shade_pipeline.purge import PurgePlan, execute_purge, plan_purge
 from shade_pipeline.runstate import LOG_STEPS, RunState, StepStatus
+from shade_pipeline.stop import find_running, stop_step
 
 if TYPE_CHECKING:
     from shade_pipeline.console.app import ConsoleApp
@@ -57,6 +59,13 @@ if TYPE_CHECKING:
 REFRESH_SECONDS = 2.0
 
 LOG_MAX_LINES = 5000
+SILENCE_WARN_S = 60.0
+"""How long a running step may print nothing before the log tab says so.
+
+Twenty minutes of a blank pane on 2026-09-04 was a step waiting on a WFS, and
+the pane had no way to say "still alive, just quiet". Sixty seconds is longer
+than any unit of the sweep and shorter than anyone's patience.
+"""
 
 STATUS_STYLE: dict[StepStatus, str] = {
     StepStatus.PENDING: "dim",
@@ -137,6 +146,10 @@ class CityScreen(Screen[None]):
         # columns, and the Server tab says out loud which key fills it.
         Binding("s", "check_server", "Check server", show=False),
         Binding("y", "copy_log", "Copy log", show=False),
+        # Off the footer like the others that did not fit. Twice is the
+        # escalation: the first press asks, the second kills the process group
+        # after a confirmation, and both are one `?` away.
+        Binding("x", "stop", "Stop the running step", show=False),
     ]
     DEFAULT_CSS = """
     CityScreen #progress-row { height: auto; padding: 0 1; }
@@ -151,6 +164,8 @@ class CityScreen(Screen[None]):
     CityScreen #explain { height: 5; padding: 1; background: $panel; }
     CityScreen #config-cost { height: 1fr; min-height: 8; }
     CityScreen #server { padding: 1; }
+    CityScreen #log-status { height: 1; padding: 0 1; background: $panel; }
+    CityScreen #log-status.quiet { background: $warning-darken-2; }
     """
 
     def __init__(self, city: str) -> None:
@@ -159,7 +174,11 @@ class CityScreen(Screen[None]):
         self._log_path: Path | None = None
         self._offset = 0
         self._stopping: int | None = None
-        """Pid of a preview already told to stop, so `v` does not signal twice."""
+        """Pid of a process already told to stop (a preview by `v`, a step by
+        `x`), so a second press escalates or explains instead of signalling
+        the same thing twice."""
+        self._last_output_at: float | None = None
+        """When the followed log last grew, for the silence line of the Log tab."""
         self._asked_server = False
         """Whether the Server tab has already made its one request."""
 
@@ -189,7 +208,10 @@ class CityScreen(Screen[None]):
                 # max_lines: the largest log under data/runs is 22 KB today and this
                 # costs nothing, but a step that turns verbose would otherwise
                 # grow this pane as far as the file goes.
-                yield RichLog(id="log", wrap=True, markup=False, max_lines=LOG_MAX_LINES)
+                yield Vertical(
+                    Static(id="log-status"),
+                    RichLog(id="log", wrap=True, markup=False, max_lines=LOG_MAX_LINES),
+                )
         yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
@@ -247,6 +269,12 @@ class CityScreen(Screen[None]):
             if step == "preview" and status is StepStatus.RUNNING:
                 port = record.params.get("web_port", DEFAULT_WEB_PORT)
                 detail = f"http://127.0.0.1:{port} (pid {record.pid})"
+            elif status is StepStatus.RUNNING and record.pid == self._stopping:
+                detail = f"pid {record.pid} (stopping)"
+            elif status is StepStatus.FAILED and not record.error and record.pid:
+                # The record still says running and nothing answers to its pid:
+                # a supervisor that was killed, or died, without writing why.
+                detail = f"process {record.pid} gone without a word"
             table.add_row(
                 step,
                 status_cell(status),
@@ -316,12 +344,14 @@ class CityScreen(Screen[None]):
         progress = progress_of(state, step)
         if progress is None:
             phase = latest_phase(state, step)
-            label.update(f"{step}: {phase or 'starting'}")
+            stopping = " (stopping)" if state.record(step).pid == self._stopping else ""
+            label.update(f"{step}: {phase or 'starting'}{stopping}")
             bar.update(total=100, progress=0)
             return
         phase = latest_phase(state, step)
         prefix = f"{step} ({phase})" if phase else step
-        label.update(f"{prefix}: {progress.describe()}")
+        stopping = " (stopping)" if state.record(step).pid == self._stopping else ""
+        label.update(f"{prefix}: {progress.describe()}{stopping}")
         bar.update(total=progress.total, progress=progress.done)
 
     # ---------------------------------------------------------------- config
@@ -431,16 +461,74 @@ class CityScreen(Screen[None]):
 
     def tail_log(self) -> None:
         if self._log_path is None or not self._log_path.exists():
+            self.refresh_log_status()
             return
+        first = self._offset == 0
         with self._log_path.open(encoding="utf-8", errors="replace") as handle:
             handle.seek(self._offset)
             fresh = handle.read()
             self._offset = handle.tell()
-        if not fresh:
+        if fresh:
+            # The first read of a log is its history, not output happening now;
+            # for that the file's own clock is the truth and the status line
+            # falls back to it until the log actually grows under our eyes.
+            self._last_output_at = None if first else time.monotonic()
+            pane = self.query_one("#log", RichLog)
+            for line in fresh.splitlines():
+                pane.write(line)
+        self.refresh_log_status()
+
+    def refresh_log_status(self) -> None:
+        """The line above the log: what is running, where it is, and since when it is quiet.
+
+        A step that prints nothing is not a step that is doing nothing -- a
+        WFS window can take a minute, a render unit eight -- but a blank pane
+        cannot tell the two apart, and on 2026-09-04 it did not for twenty
+        minutes. This line reads the same event stream the Steps tab does, so
+        the phase and the count are there even when the log is not, and it
+        turns yellow once the silence passes :data:`SILENCE_WARN_S`.
+        """
+        status = self.query_one("#log-status", Static)
+        try:
+            state = self.state()
+        except OSError, ValueError:
+            status.update("")
             return
-        pane = self.query_one("#log", RichLog)
-        for line in fresh.splitlines():
-            pane.write(line)
+        running = [
+            step
+            for step in LOG_STEPS
+            if step != "preview" and state.status(step) is StepStatus.RUNNING
+        ]
+        if not running:
+            status.remove_class("quiet")
+            status.update("nothing running" if self._log_path is None else f"{self._log_path.name}")
+            return
+        step = running[0]
+        parts = [step]
+        phase = latest_phase(state, step)
+        progress = progress_of(state, step)
+        if phase:
+            parts.append(phase)
+        if progress is not None:
+            parts.append(progress.describe())
+        if self._last_output_at is None:
+            # Followed since the log was opened, or the log has not grown since
+            # this screen opened: the file's own clock is the best there is.
+            quiet = self._quiet_since_file()
+        else:
+            quiet = time.monotonic() - self._last_output_at
+        if quiet is not None:
+            parts.append(f"last output {format_duration(quiet)} ago")
+        status.set_class(quiet is not None and quiet >= SILENCE_WARN_S, "quiet")
+        status.update(" . ".join(parts))
+
+    def _quiet_since_file(self) -> float | None:
+        if self._log_path is None:
+            return None
+        try:
+            return max(0.0, time.time() - self._log_path.stat().st_mtime)
+        except OSError:
+            return None
 
     # --------------------------------------------------------------- actions
 
@@ -601,6 +689,57 @@ class CityScreen(Screen[None]):
         self.notify(
             f"preview on http://127.0.0.1:{DEFAULT_WEB_PORT} (pid {pid}); press v again to stop it"
         )
+
+    def action_stop(self) -> None:
+        """Stop the step that is running: ask first, kill on the second press.
+
+        The first `x` sends SIGTERM to the supervisor, which records the step as
+        failed with "stopped by the operator" and lets the units in flight
+        finish -- a tile unit can take minutes, and that wait is the price of
+        a clean record. The second `x`, while the same pid is still alive, is
+        the escalation: after a confirmation, SIGKILL to the whole process
+        group. Nothing is written by a killed supervisor, and the row says so.
+        """
+        try:
+            running = find_running(self.state())
+        except (OSError, ValueError) as error:
+            self.notify(str(error), severity="error")
+            return
+        if running is None:
+            self.notify(f"{self.city}: nothing is running")
+            return
+        if running.pid == self._stopping:
+            self.app.push_screen(
+                ConfirmScreen(
+                    f"Kill {running.step} now",
+                    f"pid {running.pid} was already asked to stop and is still alive.\n\n"
+                    f"SIGKILL ends it and its workers this instant: the units in flight "
+                    f"are lost (a resumed render skips only the finished ones) and the "
+                    f"step is left failed without a reason.",
+                    "Kill it",
+                ),
+                lambda confirmed: self.kill_now(confirmed, running),
+            )
+            return
+        try:
+            sent = stop_step(running)
+        except OSError as error:
+            self.notify(f"could not stop pid {running.pid}: {error}", severity="error")
+            return
+        self._stopping = running.pid
+        self.notify(f"{sent}; press x again to kill it")
+        self.refresh_steps()
+
+    def kill_now(self, confirmed: bool, running: Any) -> None:
+        if not confirmed:
+            return
+        try:
+            sent = stop_step(running, kill=True)
+        except OSError as error:
+            self.notify(f"could not kill pid {running.pid}: {error}", severity="error")
+            return
+        self.notify(sent)
+        self.refresh_steps()
 
     def action_publish(self) -> None:
         """Show the plan in full, then ask. Publishing is never automatic."""

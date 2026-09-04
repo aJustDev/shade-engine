@@ -1795,3 +1795,99 @@ def test_with_no_cities_the_screen_says_how_to_make_one(tmp_path: Path) -> None:
 
     assert "n" in seen["hint"]
     assert "no cities" in seen["hint"].lower()
+
+
+# ----------------------------------------------------------- stopping a step
+
+
+def test_x_stops_the_running_step_once_and_offers_to_kill_it_twice(workspace: Path) -> None:
+    """The first press asks; the second, with the pid still alive, asks *you*.
+
+    A SIGTERM lets the units in flight finish and leaves a record that says who
+    stopped it. A SIGKILL leaves nothing, so it sits behind a confirmation and
+    never fires on a reflex.
+    """
+    state = _state(workspace)
+    log, events = state.paths_for("tiles")
+    state.begin("tiles", log=log, events=events)  # pid = the test process, alive
+    app = _app(workspace)
+    signalled: list[tuple[str, int, int]] = []
+    seen: list[str] = []
+
+    async def scenario(pilot: Any) -> None:
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("x")
+        await pilot.pause()
+        seen.append(str(app.screen.query_one("#progress-label", Static).render()))
+        await pilot.press("x")
+        await pilot.pause()
+        seen.append(type(app.screen).__name__)
+        await pilot.press("escape")  # refuse the kill
+        await pilot.pause()
+
+    with (
+        patch(
+            "shade_pipeline.stop.os.kill",
+            lambda pid, sig: signalled.append(("kill", pid, sig)),
+        ),
+        patch(
+            "shade_pipeline.stop.os.killpg",
+            lambda pgid, sig: signalled.append(("killpg", pgid, sig)),
+        ),
+    ):
+        drive(app, scenario)
+
+    assert signalled == [("kill", os.getpid(), signal.SIGTERM)]
+    assert "(stopping)" in seen[0]
+    assert seen[1] == "ConfirmScreen"
+
+
+def test_x_with_nothing_running_only_says_so(workspace: Path) -> None:
+    app = _app(workspace)
+    signalled: list[tuple[int, int]] = []
+
+    async def scenario(pilot: Any) -> None:
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("x")
+        await pilot.pause()
+
+    with patch("shade_pipeline.stop.os.kill", lambda pid, sig: signalled.append((pid, sig))):
+        drive(app, scenario)
+
+    assert signalled == []
+
+
+def test_the_log_tab_says_how_long_a_step_has_been_quiet(workspace: Path) -> None:
+    """Twenty minutes of a blank pane was a step waiting on a WFS, alive and mute."""
+    state = _state(workspace)
+    log, events = state.paths_for("cadastre")
+    state.begin("cadastre", log=log, events=events)
+    log.write_text(
+        "cadastre [12/117] 353389,4159595-353889,4160095 101 buildings\n", encoding="utf-8"
+    )
+    old = time.time() - 5 * 60
+    os.utime(log, (old, old))
+    app = _app(workspace)
+    seen: list[tuple[str, bool]] = []
+
+    async def scenario(pilot: Any) -> None:
+        await pilot.press("enter")
+        await pilot.pause()
+        screen = app.screen
+        screen.query_one("TabbedContent").active = "log-pane"  # type: ignore[attr-defined]
+        await pilot.pause()
+        # The tail ran at least once on the interval; force one more so the
+        # status line reflects the file's own clock.
+        screen.tail_log()  # type: ignore[attr-defined]
+        await pilot.pause()
+        status = screen.query_one("#log-status", Static)
+        seen.append((str(status.render()), status.has_class("quiet")))
+
+    drive(app, scenario)
+
+    text, quiet = seen[0]
+    assert text.startswith("cadastre")
+    assert "last output" in text and "ago" in text
+    assert quiet, "five minutes of silence is past the warning line"
