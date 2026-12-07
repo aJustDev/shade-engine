@@ -66,9 +66,10 @@ services:
   pipeline:
     image: shade:prod
     profiles: [tools]
-    # /opt/shade/data belongs to the host user (uid 1001), not to the
-    # image's `app` (1000); HOME because uid 1001 has no passwd entry.
-    user: "1001:1001"
+    # /opt/shade/data belongs to the host deploy user (`apps`, uid 1002),
+    # not to the image's `app` (1000); HOME because uid 1002 has no passwd
+    # entry inside the image.
+    user: "1002:1002"
     environment:
       HOME: /tmp
     volumes:
