@@ -1,0 +1,8 @@
+# Workflow actions only: they are pinned by SHA (version in a comment) and
+# Dependabot bumps both together.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
