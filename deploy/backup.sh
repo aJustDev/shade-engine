@@ -22,9 +22,9 @@ APP_DIR="${APP_DIR:-/opt/shade}"
 ENV_FILE="${ENV_FILE:-$APP_DIR/.env}"
 BACKUP_DIR="${BACKUP_DIR:-/srv/shade-backups}"
 DB_CONTAINER="${DB_CONTAINER:-shade-db-1}"
-# Las credenciales R2 son del host, compartidas con los demas backups. Viven
-# bajo /etc/ductual por razones historicas: ductual fue el primero en tenerlas.
-R2_ENV_FILE="${R2_ENV_FILE:-/etc/ductual/backup.env}"
+# Credenciales R2 de las apps del host (usuario apps), separadas de las de
+# ductual: su propio bucket y token.
+R2_ENV_FILE="${R2_ENV_FILE:-/etc/apps/backup.env}"
 R2_PREFIX="${R2_PREFIX:-shade}"
 
 log() { echo "[backup $(date -Iseconds)] $*"; }
