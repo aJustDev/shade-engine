@@ -47,6 +47,8 @@ services:
   migrate:
     image: shade:prod
     command: alembic upgrade head
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
       SHADE_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@db:5432/${POSTGRES_DB:?}
     depends_on:
@@ -70,6 +72,8 @@ services:
     # not to the image's `app` (1000); HOME because uid 1002 has no passwd
     # entry inside the image.
     user: "1002:1002"
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
       HOME: /tmp
     volumes:
@@ -84,6 +88,12 @@ services:
     build:
       context: .
     restart: unless-stopped
+    # Hardened: no privilege escalation, no Linux capabilities, read-only root
+    # filesystem (only /tmp, in memory). The data mounts are read-only anyway.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ["/tmp"]
     environment:
       SHADE_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@db:5432/${POSTGRES_DB:?}
       # $$ escapes compose interpolation; the runtime value ends in one $.
