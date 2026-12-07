@@ -50,7 +50,8 @@ from shade_pipeline.tiles import (
 )
 from shade_pipeline.verify import verify_artifacts
 
-DEFAULT_HOST = "cartagena"
+DEFAULT_HOST = "cartagena-apps"
+"""ssh alias of the deploy user (`apps`), which owns /opt/shade on the server."""
 DEFAULT_REMOTE_ROOT = "/opt/shade"
 LIVE_CONFIG_DIR = "live/cities"
 """Where the server keeps the configs it is actually serving, relative to the root.
