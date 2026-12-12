@@ -851,3 +851,17 @@ def test_cli_tiles_smoke(built_city: Path, tmp_path: Path) -> None:
         ],
     )
     assert night.exit_code == 1
+
+
+def test_the_render_block_cache_reaches_gdal_in_bytes() -> None:
+    """``Env(GDAL_CACHEMAX=512)`` was a 512-byte cache, and every render ran without one.
+
+    rasterio hands the value straight to ``GDALSetCacheMax64``, which counts
+    bytes. Read back from GDAL, not from our own constant.
+    """
+    from rasterio._env import get_gdal_config
+
+    from shade_pipeline.tiles import GDAL_CACHE_MB, block_cache_env
+
+    with block_cache_env():
+        assert get_gdal_config("GDAL_CACHEMAX") == GDAL_CACHE_MB * 1024 * 1024
