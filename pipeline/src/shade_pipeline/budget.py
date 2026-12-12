@@ -297,6 +297,24 @@ def estimate_stack_disk_bytes(rows: int, cols: int) -> int:
     return STACK_DISK_BYTES_PER_PIXEL * rows * cols
 
 
+def workers_whose_stacks_stay_cached(rows: int, cols: int) -> int | None:
+    """How many render workers before their stacks stop fitting in RAM; None if unreadable.
+
+    Not a memory limit -- the stacks live on disk -- but a speed one. The warper
+    rereads a unit's stack once per zoom, and while the stacks of every worker
+    in flight fit in the page cache those rereads cost nothing. Past that they
+    go to disk, and the kernel's share of the CPU climbs. Measured on Barcelona
+    (2026-12-12, S8.4), 4.3 GB of stack per worker against ~50 GiB of cache: 8
+    workers gave 20.3 instants an hour, 16 gave 28.5 and 31 gave 27.8, with a
+    third of the CPU in the kernel. The knee sits where the stacks overflow
+    the available RAM once, ~13 workers there; on Montilla this never binds.
+    """
+    available = available_bytes()
+    if available is None:
+        return None
+    return max(1, available // estimate_stack_disk_bytes(rows, cols))
+
+
 class ScratchSpaceError(ValueError):
     """The render's work directory cannot hold the stacks of the workers asked for."""
 

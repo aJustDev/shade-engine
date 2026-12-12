@@ -17,6 +17,7 @@ from shade_pipeline.budget import (
     estimate_sweep_worker_bytes,
     estimate_tiles_worker_bytes,
     rss_snapshot,
+    workers_whose_stacks_stay_cached,
 )
 
 GIB = 2**30
@@ -216,3 +217,13 @@ def test_serial_path_warns_instead_of_failing_silently(monkeypatch: pytest.Monke
     assert quiet == []
     # No progress sink means no warning, and never an exception.
     budget.warn_if_serial_is_tight(34 * GIB, None)
+
+
+def test_a_wide_city_stops_where_its_stacks_overflow_the_page_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Barcelona on this machine: ~13 workers before the stacks go to disk; Montilla: no cap."""
+    monkeypatch.setattr(budget, "available_bytes", lambda: 52 * GIB)
+    assert workers_whose_stacks_stay_cached(16444, 14508) == 13
+    montilla = workers_whose_stacks_stay_cached(6414, 4253)
+    assert montilla is not None and montilla > 100

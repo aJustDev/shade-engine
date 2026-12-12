@@ -18,7 +18,12 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Footer, Input, Label, Static, Switch
 
 from shade_core.config import CityConfig
-from shade_pipeline.budget import cpu_budget, estimate_tiles_worker_bytes, workers_that_fit
+from shade_pipeline.budget import (
+    cpu_budget,
+    estimate_tiles_worker_bytes,
+    workers_that_fit,
+    workers_whose_stacks_stay_cached,
+)
 from shade_pipeline.grid import grid_shape
 from shade_pipeline.runstate import CHAIN, UNATTENDED
 from shade_pipeline.tiles import DEFAULT_MAX_ZOOM, DEFAULT_MIN_ZOOM
@@ -51,18 +56,22 @@ def suggested_sweep_workers() -> int:
 
 
 def suggested_tile_workers(config: CityConfig) -> int:
-    """Cores worth using, capped by how many render workers this machine holds.
+    """Cores worth using, capped by memory and by the page cache.
 
-    The tile phase is bound by memory and not by cores -- one worker holds
-    whole-raster arrays for an instant -- so proposing ``cpu_budget()`` would
-    routinely propose a number ``build_tiles`` then rejects. This used to be
-    the one number for both phases, and it throttled the sweep: for Cordoba it
-    proposed 2 where 45 sweep workers fit. Now each phase gets its own.
+    Until S8.3 a render worker held whole-raster arrays and memory decided
+    this number. Since then a worker is about a gigabyte whatever the city, and
+    what caps a wide pool is the disk: past the number of workers whose stacks
+    fit in RAM, more workers render no faster (Barcelona: 28.5 instants an hour
+    at 16, 27.8 at 31). This used to be the one number for both phases, and it
+    throttled the sweep: for Cordoba it proposed 2 where 45 sweep workers fit.
     """
     rows, cols = grid_shape(config.bbox, config.resolution_m)
-    fits = workers_that_fit(estimate_tiles_worker_bytes(rows, cols))
-    cores = suggested_sweep_workers()
-    return max(1, min(cores, fits)) if fits is not None else cores
+    limits = [
+        suggested_sweep_workers(),
+        workers_that_fit(estimate_tiles_worker_bytes(rows, cols)),
+        workers_whose_stacks_stay_cached(rows, cols),
+    ]
+    return max(1, min(limit for limit in limits if limit is not None))
 
 
 def suggested_workers(config: CityConfig) -> int:
