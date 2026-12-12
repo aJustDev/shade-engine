@@ -1,0 +1,38 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "city": "lucena"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -4.502802,
+              37.40054
+            ],
+            [
+              -4.458438,
+              37.40054
+            ],
+            [
+              -4.458263,
+              37.420921
+            ],
+            [
+              -4.502901,
+              37.420921
+            ],
+            [
+              -4.502802,
+              37.40054
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}
