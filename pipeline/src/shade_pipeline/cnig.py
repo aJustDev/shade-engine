@@ -55,6 +55,7 @@ from typing import Final
 
 import httpx
 from pyproj import Transformer
+from shapely.geometry.base import BaseGeometry
 
 from shade_core.config import Bbox
 from shade_pipeline.sources import CoverageError, LocalDirectory
@@ -76,6 +77,9 @@ _MANUAL_FALLBACK = (
 
 # NW corner in km: a 3-digit easting and a 4-digit northing between separators.
 _TILE_NAME_RE = re.compile(r"[-_](\d{3})[-_](\d{4})[-_]")
+# ICGC sheet: "full1km" + easting km (3 digits) + northing km without its
+# thousands (3 digits), by the SW corner (shade-docs: learning/icgc-lidar.md).
+_ICGC_TILE_NAME_RE = re.compile(r"full1km(\d{3})(\d{3})")
 _CATALOG_NAME_RE = re.compile(r"PNOA[-_][\w.-]+?\.laz", re.IGNORECASE)
 _CATALOG_SEC_RE = re.compile(r'id="linkDescDir_(\d+)"')
 _CATALOG_TOTAL_RE = re.compile(r'id="totalArchivos"[^>]*value="(\d+)"')
@@ -101,11 +105,21 @@ def expected_tiles(bbox: Bbox, buffer_m: float, tile_km: int = 1) -> set[tuple[i
 
 
 def parse_tile_name(filename: str) -> tuple[int, int] | None:
-    """Extract the (easting_km, northing_km) key from a PNOA tile name; None if absent."""
+    """Extract the (easting_km, northing_km) NW-corner key from a tile name; None if absent.
+
+    ICGC sheets name the SW corner and drop the northing's thousands, so
+    ``full1km430584`` covers northing 4584-4585 km and comes back as
+    ``(430, 4585)``: the key of the PNOA tile over the same square, which lets
+    a cache of either provider read the same. The thousands are always 4
+    because every ICGC sheet is in Catalonia (northing 4.48-4.75 M).
+    """
     match = _TILE_NAME_RE.search(filename)
-    if match is None:
+    if match is not None:
+        return int(match.group(1)), int(match.group(2))
+    icgc = _ICGC_TILE_NAME_RE.search(filename)
+    if icgc is None:
         return None
-    return int(match.group(1)), int(match.group(2))
+    return int(icgc.group(1)), 4000 + int(icgc.group(2)) + 1
 
 
 def parse_catalog_page(html: str) -> tuple[list[tuple[str, str]], int]:
@@ -203,7 +217,9 @@ class CnigSource:
         self._client = client
         self._progress = progress if progress is not None else lambda _message: None
 
-    def files_covering(self, bbox: Bbox, buffer_m: float) -> list[Path]:
+    def files_covering(
+        self, bbox: Bbox, buffer_m: float, required: BaseGeometry | None = None
+    ) -> list[Path]:
         """Ensure the padded bbox's tiles are cached, then select and validate them."""
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         missing = self._missing_tiles(bbox, buffer_m)
@@ -213,7 +229,7 @@ class CnigSource:
             else:
                 with new_client() as client:
                     self._download(client, bbox, buffer_m, missing)
-        return LocalDirectory(self.cache_dir).files_covering(bbox, buffer_m)
+        return LocalDirectory(self.cache_dir).files_covering(bbox, buffer_m, required)
 
     def _missing_tiles(self, bbox: Bbox, buffer_m: float) -> set[tuple[int, int]]:
         """Expected tile keys minus those already cached as valid LAZ.

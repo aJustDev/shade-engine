@@ -120,6 +120,11 @@ def _make_source(
     """
     if lidar_dir is not None:
         return LocalDirectory(lidar_dir)
+    if config.sources.get("lidar") == "icgc":
+        # No downloader: the ICGC serves its sheets from an open HTTP directory
+        # (shade-docs: learning/icgc-lidar.md) and they are fetched into the
+        # cache by hand; the build only reads them.
+        return LocalDirectory(cache_dir or Path("data/lidar") / config.id)
     if config.sources.get("lidar") == "pnoa":
         return CnigSource(
             cache_dir if cache_dir is not None else Path("data/lidar") / config.id,

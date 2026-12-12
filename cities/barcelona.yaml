@@ -16,8 +16,11 @@ resolution_m: 1.0
 horizon_sectors: 64
 horizon_max_distance_m: 500 # radio del barrido; tambien buffer del bbox
 sources:
-  lidar: pnoa # driver de descarga (CnigSource)
-  pnoa_series: LIDA3 # sondeo 2026-08-16: 12/12 teselas del recorte del Eixample en catalogo
-  lidar_coverage: PNOA 3a cobertura, vuelo CAT 2021, clasificacion NPC02 # informativo
+  # ICGC y no CNIG: desde 2026-12 el CNIG pide reCAPTCHA por descarga. Sin
+  # descargador: las hojas se bajan a mano del directorio abierto del ICGC a
+  # data/lidar/barcelona, y el build las lee con las clases del ICGC.
+  # Ver shade-docs: learning/icgc-lidar.md.
+  lidar: icgc
+  lidar_coverage: ICGC LiDAR Territorial v3.1, vuelos 2021-2023, 256 hojas de 1 km (32 de mar no existen) # informativo
 attribution:
-  - Obra derivada de PNOA-cob3 2021 CC-BY 4.0 scne.es
+  - Obra derivada de LiDAR Territorial v3.1 2021-2023 CC-BY 4.0 icgc.cat

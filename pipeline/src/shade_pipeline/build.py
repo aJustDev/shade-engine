@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
+from shapely import box
 
 from shade_core.artifacts import (
     BLOCKER_CLASS_FILENAME,
@@ -61,8 +62,13 @@ from shade_pipeline.footprints import (
 from shade_pipeline.grid import buffer_pixels, grid_shape, padded_bbox, transform_from_bbox
 from shade_pipeline.horizon import ANGLE_MAX_DEG, HorizonParams, compute_horizon_tiled
 from shade_pipeline.progress import format_bytes, format_duration
-from shade_pipeline.rasterize import BUILDING_MARGIN_M, rasterize_lidar
-from shade_pipeline.sources import LidarSource
+from shade_pipeline.rasterize import (
+    BUILDING_MARGIN_M,
+    CLASSES_BY_SOURCE,
+    PNOA_CLASSES,
+    rasterize_lidar,
+)
+from shade_pipeline.sources import LidarSource, lidar_footprint
 from shade_pipeline.tiles import bounds_wgs84
 from shade_pipeline.trees import (
     DENSE_RADIUS_M,
@@ -171,8 +177,10 @@ def build_city(
     # First of all, before any hour is spent: a computation area that does not
     # parse, or does not touch the bbox, has to fail now.
     coverage: npt.NDArray[np.bool_] | None = None
+    area_geometry = None
     if config.area is not None:
         drawn = read_area(Path(config.area), config.crs)
+        area_geometry = drawn.projected
         coverage = coverage_mask(drawn.projected, config.bbox, resolution)
         covered = int(coverage.sum())
         if covered == 0:
@@ -185,12 +193,24 @@ def build_city(
             f"({100.0 * covered / coverage.size:.0f}% of the bbox)"
         )
 
-    files = source.files_covering(config.bbox, pad * resolution)
+    # With an area, only the area has to be under the files: the margin is
+    # read for its obstacles, and on a coast part of it is sea with no sheet.
+    # What the margin lacks is said here and read as open ground downstream.
+    files = source.files_covering(config.bbox, pad * resolution, area_geometry)
     say(
         f"{len(files)} lidar files ready in {format_duration(time.monotonic() - build_start)} "
         f"({format_bytes(sum(path.stat().st_size for path in files))})"
     )
-    phase("lidar", build_start, files=len(files))
+    margin_gap_m2 = 0.0
+    if area_geometry is not None:
+        margin = area_geometry.buffer(params.max_distance_m).intersection(box(*padded))
+        margin_gap_m2 = float(margin.difference(lidar_footprint(files)).area)
+        if margin_gap_m2 > 0:
+            say(
+                f"lidar leaves {margin_gap_m2:,.0f} m2 of the {margin.area:,.0f} m2 within "
+                f"{params.max_distance_m:g} m of the area without points; read as open ground"
+            )
+    phase("lidar", build_start, files=len(files), margin_gap_m2=round(margin_gap_m2))
 
     # Before the hours of binning and sweeping: a dead Overpass has to fail now,
     # not three phases in. The polygons cover the padded bbox because obstacles
@@ -228,7 +248,17 @@ def build_city(
         phase("trees", phase_start, specimens=len(tree_positions))
 
     phase_start = time.monotonic()
-    stack = rasterize_lidar(files, padded, resolution, progress=progress)
+    classes = CLASSES_BY_SOURCE.get(config.sources.get("lidar", "pnoa"), PNOA_CLASSES)
+    stack = rasterize_lidar(
+        files,
+        padded,
+        resolution,
+        progress=progress,
+        classes=classes,
+        required=(
+            None if area_geometry is None else coverage_mask(area_geometry, padded, resolution)
+        ),
+    )
     total_points = sum(stack.point_counts.values())
     say(
         f"binning done in {format_duration(time.monotonic() - phase_start)} "

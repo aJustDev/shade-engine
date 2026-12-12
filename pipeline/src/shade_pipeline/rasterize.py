@@ -6,8 +6,9 @@ points it received. Per cell:
 
 - **DSM**: highest z among *first returns* -- the surface a sun ray meets
   first (canopy tops, roofs).
-- **DTM**: mean z of ground-classified points (ASPRS class 2), whatever their
-  return number (under vegetation the ground echo is usually a later return).
+- **DTM**: mean z of ground-classified points (ASPRS class 2 in PNOA; see
+  :class:`LidarClasses` for other providers), whatever their return number
+  (under vegetation the ground echo is usually a later return).
 - **landcover**: the class of the point that set the cell's DSM, so the
   horizon sweep can report *what* blocks the sun there -- except that a
   building point within ``BUILDING_MARGIN_M`` of the cell maximum wins it
@@ -15,7 +16,8 @@ points it received. Per cell:
 
 Cells without ground points -- building footprints, water -- are DTM holes
 filled by inverse-distance interpolation from surrounding ground pixels
-(rasterio's ``fillnodata``). Cells without any first return copy the filled
+(rasterio's ``fillnodata``); see :func:`fill_dtm_gaps` for the holes too wide
+for that, such as open sea. Cells without any first return copy the filled
 DTM, and the DSM is floored at the DTM to guard against noise points below
 the terrain. Noise *above* the terrain has no such floor, so noise and
 overlap classes (7, 18, 12) and withheld-flagged points are dropped before
@@ -34,6 +36,7 @@ import numpy as np
 import numpy.typing as npt
 import rasterio.fill
 from affine import Affine
+from scipy import ndimage
 
 from shade_core.config import Bbox
 from shade_core.shade import Landcover
@@ -48,6 +51,47 @@ LIDAR_CLASS_LOW_NOISE = 7
 LIDAR_CLASS_OVERLAP = 12
 LIDAR_CLASS_HIGH_NOISE = 18
 DROPPED_CLASSES = (LIDAR_CLASS_LOW_NOISE, LIDAR_CLASS_OVERLAP, LIDAR_CLASS_HIGH_NOISE)
+
+
+@dataclass(frozen=True)
+class LidarClasses:
+    """Which point classes feed each layer, per provider.
+
+    ASPRS fixes the low numbers, but each provider decides what it puts in
+    them and adds classes of its own. ``building`` only decides the cell's
+    *label* (the DSM keeps every first return, whatever its class), so moving
+    a class into it re-attributes shade and never adds or removes any.
+    """
+
+    ground: tuple[int, ...]
+    vegetation: tuple[int, ...]
+    building: tuple[int, ...]
+    dropped: tuple[int, ...]
+
+
+PNOA_CLASSES: Final = LidarClasses(
+    ground=(LIDAR_CLASS_GROUND,),
+    vegetation=LIDAR_CLASSES_VEGETATION,
+    building=(LIDAR_CLASS_BUILDING,),
+    dropped=DROPPED_CLASSES,
+)
+"""Every city built before 2026-12, and every PNOA tile (CNIG)."""
+
+ICGC_CLASSES: Final = LidarClasses(
+    # 8 = model key points, a subset of the ground the ICGC takes out of 2
+    # (7.2% of the points against 5.9% left in 2 on an Eixample sheet); 9 =
+    # water, whose surface is the floor over the sea and the river mouths.
+    ground=(LIDAR_CLASS_GROUND, 8, 9),
+    vegetation=LIDAR_CLASSES_VEGETATION,
+    # 76 = points under a building (facades), 77 = on a roof but in no other
+    # class (antennas, plant rooms): both are the building, for the label.
+    building=(LIDAR_CLASS_BUILDING, 76, 77),
+    # 18 is "air points, > 200 m above ground" here, noise all the same.
+    dropped=DROPPED_CLASSES,
+)
+"""LiDAR Territorial v3.1 of the ICGC (Catalonia); shade-docs: learning/icgc-lidar.md."""
+
+CLASSES_BY_SOURCE: Final = {"pnoa": PNOA_CLASSES, "icgc": ICGC_CLASSES}
 
 BUILDING_MARGIN_M: Final = 1.0
 """A building point this close to the cell maximum takes the cell's label.
@@ -92,8 +136,14 @@ def rasterize_lidar(
     *,
     chunk_size: int = 2_000_000,
     progress: Callable[[str], None] | None = None,
+    classes: LidarClasses = PNOA_CLASSES,
+    required: npt.NDArray[np.bool_] | None = None,
 ) -> RasterStack:
     """Bin LAZ/LAS files into DSM, DTM and landcover over ``bbox``.
+
+    ``classes`` says which point classes are ground, vegetation, building and
+    noise for the provider that delivered the files. ``required`` marks the
+    cells whose DTM has to be measured, as in :func:`fill_dtm_gaps`.
 
     ``bbox`` is the (already padded) target extent in the same projected CRS
     the files are delivered in; points outside it are dropped. Files are read
@@ -161,7 +211,7 @@ def rasterize_lidar(
                     else np.zeros(len(x), dtype=bool)
                 )
                 keep = ~(
-                    np.isin(classification, DROPPED_CLASSES)
+                    np.isin(classification, classes.dropped)
                     | np.asarray(points.withheld, dtype=bool)
                     | overlap
                 )
@@ -178,11 +228,11 @@ def rasterize_lidar(
                 first = first[inside]
 
                 np.maximum.at(dsm_max, idx[first], z[first])
-                building = first & (classification == LIDAR_CLASS_BUILDING)
+                building = first & np.isin(classification, classes.building)
                 np.maximum.at(building_max, idx[building], z[building])
-                vegetation = first & np.isin(classification, LIDAR_CLASSES_VEGETATION)
+                vegetation = first & np.isin(classification, classes.vegetation)
                 np.maximum.at(vegetation_max, idx[vegetation], z[vegetation])
-                ground = classification == LIDAR_CLASS_GROUND
+                ground = np.isin(classification, classes.ground)
                 np.add.at(dtm_sum, idx[ground], z[ground])
                 np.add.at(dtm_count, idx[ground], 1)
         point_counts[path.name] = total
@@ -193,7 +243,9 @@ def rasterize_lidar(
     dtm = np.full(n, np.nan, dtype=np.float32)
     np.divide(dtm_sum, dtm_count, out=dtm, where=dtm_count > 0)
     del dtm_sum, dtm_count
-    dtm_filled = fill_dtm_gaps(dtm.reshape(rows, cols), resolution_m=resolution_m)
+    dtm_filled = fill_dtm_gaps(
+        dtm.reshape(rows, cols), resolution_m=resolution_m, required=required
+    )
 
     # Landcover = class of the point that set the cell's DSM, with buildings
     # winning ties and anything within BUILDING_MARGIN_M of the maximum.
@@ -224,6 +276,7 @@ def fill_dtm_gaps(
     *,
     resolution_m: float,
     max_search_distance_m: float = 200.0,
+    required: npt.NDArray[np.bool_] | None = None,
 ) -> npt.NDArray[np.float32]:
     """Fill NaN holes by inverse-distance interpolation from valid pixels.
 
@@ -238,6 +291,14 @@ def fill_dtm_gaps(
     between the GAL-E 2016 and CYL-NW 2021 PNOA flight blocks, which are
     clipped to their regional border and leave a sliver with no points at
     all (labana, ~450 x 150 m).
+
+    ``required`` narrows that guard to the cells whose terrain is measured
+    and not just read: the computation area, where the observer stands on the
+    DTM. A remainder outside it -- the open sea past the last LiDAR sheet of
+    a coastal city, kilometres wide -- takes the value of the nearest
+    measured cell instead of raising, which over the sea is the water surface
+    and, as an obstacle, a flat floor. None keeps the old rule: any remainder
+    raises.
     """
     valid = ~np.isnan(dtm)
     if valid.all():
@@ -248,7 +309,14 @@ def fill_dtm_gaps(
         max_search_distance=max_search_distance_m / resolution_m,
         smoothing_iterations=0,
     )
-    remaining = int(np.isnan(filled).sum())
+    holes = np.isnan(filled)
+    if required is not None and holes.any() and not (holes & required).any():
+        # Nearest measured cell, by the feature transform: int32 indices, two
+        # per cell, which at city scale is the price of not inventing a level.
+        nearest = ndimage.distance_transform_edt(holes, return_distances=False, return_indices=True)
+        nearest_filled: npt.NDArray[np.float32] = filled[tuple(nearest)]
+        return nearest_filled
+    remaining = int((holes if required is None else holes & required).sum())
     if remaining:
         raise ValueError(
             f"DTM has {remaining} cells with no ground point within "

@@ -117,6 +117,13 @@ def test_parse_tile_name_hyphens_and_underscores() -> None:
     assert parse_tile_name("readme.txt") is None
 
 
+def test_parse_tile_name_icgc_sheet_comes_back_by_its_nw_corner() -> None:
+    # SW-corner naming: 430584 is x 430-431 km, y 4584-4585 km, the same
+    # square the CNIG calls 430-4585. Off by one would shift a km north.
+    assert parse_tile_name("lidar-territorial-v3r1-full1km430584-2021-2023.laz") == (430, 4585)
+    assert parse_tile_name("PNOA-2021-CAT-430-4585-H31-NPC02.LAZ") == (430, 4585)
+
+
 def test_bbox_polygon_wgs84_lonlat_order() -> None:
     import json
 

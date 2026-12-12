@@ -4,9 +4,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from shapely import box
 
 import laz_fixture
-from shade_pipeline.sources import CoverageError, LocalDirectory
+from shade_pipeline.sources import CoverageError, LocalDirectory, lidar_footprint
 
 
 def _write_tile(path: Path, min_x: float, min_y: float, max_x: float, max_y: float) -> None:
@@ -51,3 +52,30 @@ def test_raises_when_union_does_not_cover(tmp_path: Path) -> None:
 def test_raises_on_empty_directory(tmp_path: Path) -> None:
     with pytest.raises(CoverageError):
         LocalDirectory(tmp_path).files_covering((0.0, 0.0, 10.0, 10.0), 0.0)
+
+
+def test_with_an_area_only_the_area_has_to_be_covered(tmp_path: Path) -> None:
+    """The coastal case: the margin runs into sea that has no sheet at all.
+
+    The single tile covers the west half; the area sits inside it, the padded
+    bbox does not. Without the area this is the error above.
+    """
+    _write_tile(tmp_path / "west.laz", 0.0, 0.0, 60.0, 120.0)
+    area = box(10.0, 10.0, 50.0, 110.0)
+    files = LocalDirectory(tmp_path).files_covering((10.0, 10.0, 110.0, 110.0), 5.0, area)
+    assert [path.name for path in files] == ["west.laz"]
+
+
+def test_an_area_reaching_past_the_files_still_raises(tmp_path: Path) -> None:
+    _write_tile(tmp_path / "west.laz", 0.0, 0.0, 60.0, 120.0)
+    area = box(10.0, 10.0, 80.0, 110.0)
+    with pytest.raises(CoverageError, match="computation area"):
+        LocalDirectory(tmp_path).files_covering((10.0, 10.0, 110.0, 110.0), 5.0, area)
+
+
+def test_footprint_is_the_union_of_the_grown_extents(tmp_path: Path) -> None:
+    _write_tile(tmp_path / "west.laz", 0.0, 0.0, 59.99, 120.0)
+    _write_tile(tmp_path / "east.laz", 60.0, 0.0, 120.0, 120.0)
+    footprint = lidar_footprint(sorted(tmp_path.glob("*.laz")))
+    assert footprint.contains(box(0.0, 0.0, 120.0, 120.0))  # seam absorbed
+    assert footprint.area == pytest.approx(122.0 * 122.0)

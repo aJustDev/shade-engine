@@ -6,14 +6,21 @@ CNIG driver lives in :mod:`shade_pipeline.cnig` (it wraps the download
 center's contract-less internal endpoints, so it stays isolated behind this
 interface and ends by delegating selection and coverage checks back to
 :class:`LocalDirectory` over its cache).
+
+A city with a computation area only has to be covered under the area: the
+rest of the padded bbox is margin, read for its obstacles, and on a coast part
+of it is sea that no provider publishes a sheet for. The build reports how
+much of the margin is left without points (see :func:`lidar_footprint`).
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 import laspy
 from shapely import box, unary_union
+from shapely.geometry.base import BaseGeometry
 
 from shade_core.config import Bbox
 
@@ -23,9 +30,26 @@ class CoverageError(RuntimeError):
 
 
 class LidarSource(Protocol):
-    def files_covering(self, bbox: Bbox, buffer_m: float) -> list[Path]:
-        """Files whose points cover ``bbox`` expanded by ``buffer_m`` meters."""
+    def files_covering(
+        self, bbox: Bbox, buffer_m: float, required: BaseGeometry | None = None
+    ) -> list[Path]:
+        """Files touching ``bbox`` expanded by ``buffer_m`` meters, which must cover it.
+
+        With ``required``, only that geometry (the computation area) has to be
+        covered; the rest of the padded bbox takes whatever files touch it.
+        """
         ...
+
+
+def lidar_footprint(paths: Sequence[Path], tolerance_m: float = 1.0) -> BaseGeometry:
+    """Union of the files' extents, each grown by ``tolerance_m`` (see LocalDirectory)."""
+    return unary_union([_extent(path).buffer(tolerance_m, join_style="mitre") for path in paths])
+
+
+def _extent(path: Path) -> BaseGeometry:
+    with laspy.open(path) as reader:
+        mins, maxs = reader.header.mins, reader.header.maxs
+    return box(float(mins[0]), float(mins[1]), float(maxs[0]), float(maxs[1]))
 
 
 @dataclass(frozen=True)
@@ -45,9 +69,12 @@ class LocalDirectory:
     directory: Path
     coverage_tolerance_m: float = 1.0
 
-    def files_covering(self, bbox: Bbox, buffer_m: float) -> list[Path]:
+    def files_covering(
+        self, bbox: Bbox, buffer_m: float, required: BaseGeometry | None = None
+    ) -> list[Path]:
         min_x, min_y, max_x, max_y = bbox
         target = box(min_x - buffer_m, min_y - buffer_m, max_x + buffer_m, max_y + buffer_m)
+        must = target if required is None else required.intersection(target)
         selected: list[Path] = []
         footprints = []
         # Match the extension case-insensitively: the CNIG serves some blocks
@@ -58,15 +85,18 @@ class LocalDirectory:
             *self.directory.glob("*.las", case_sensitive=False),
         ]
         for path in sorted(tiles):
-            with laspy.open(path) as reader:
-                mins, maxs = reader.header.mins, reader.header.maxs
-            footprint = box(float(mins[0]), float(mins[1]), float(maxs[0]), float(maxs[1]))
+            footprint = _extent(path)
             if footprint.intersects(target):
                 selected.append(path)
                 footprints.append(footprint.buffer(self.coverage_tolerance_m, join_style="mitre"))
-        if not footprints or not unary_union(footprints).contains(target):
+        if not footprints or not unary_union(footprints).contains(must):
+            what = (
+                f"bbox {bbox} plus a {buffer_m} m buffer"
+                if required is None
+                else f"the computation area of bbox {bbox}"
+            )
             raise CoverageError(
-                f"LAZ files under {self.directory} do not cover bbox {bbox} "
-                f"plus a {buffer_m} m buffer (found {len(selected)} intersecting files)"
+                f"LAZ files under {self.directory} do not cover {what} "
+                f"(found {len(selected)} intersecting files)"
             )
         return selected

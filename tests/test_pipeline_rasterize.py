@@ -10,7 +10,12 @@ from numpy.testing import assert_allclose, assert_array_equal
 import laz_fixture
 import synthetic
 from shade_core.shade import Landcover
-from shade_pipeline.rasterize import RasterStack, fill_dtm_gaps, rasterize_lidar
+from shade_pipeline.rasterize import (
+    ICGC_CLASSES,
+    RasterStack,
+    fill_dtm_gaps,
+    rasterize_lidar,
+)
 
 BBOX = (0.0, 0.0, 4.0, 4.0)  # 4x4 cells at 1 m; cell (0, 0) covers x in [0,1), y in [3,4)
 
@@ -201,6 +206,69 @@ def test_fill_dtm_gaps_search_distance_is_metric() -> None:
 def test_fill_dtm_gaps_raises_when_unfillable() -> None:
     with pytest.raises(ValueError, match="no ground point"):
         fill_dtm_gaps(np.full((5, 5), np.nan, dtype=np.float32), resolution_m=1.0)
+
+
+def test_a_hole_outside_the_required_cells_takes_the_nearest_level() -> None:
+    """The open sea past a coastal city's last sheet: too wide to interpolate.
+
+    Outside the computation area nobody stands on it, so it takes the level
+    of the nearest measured cell -- the water -- instead of failing the build.
+    """
+    dtm = np.full((1, 600), np.nan, dtype=np.float32)
+    dtm[0, :10] = 3.0  # the shore; 590 m of nothing past it
+    required = np.zeros_like(dtm, dtype=np.bool_)
+    required[0, :5] = True
+
+    filled = fill_dtm_gaps(dtm.copy(), resolution_m=1.0, required=required)
+
+    assert not np.isnan(filled).any()
+    assert filled[0, -1] == pytest.approx(3.0)
+
+
+def test_a_hole_inside_the_required_cells_still_raises() -> None:
+    """Under the observer the terrain has to be measured, coast or not."""
+    dtm = np.full((1, 600), np.nan, dtype=np.float32)
+    dtm[0, :10] = 3.0
+    required = np.zeros_like(dtm, dtype=np.bool_)
+    required[0, 500] = True
+
+    with pytest.raises(ValueError, match="1 cells with no ground point"):
+        fill_dtm_gaps(dtm.copy(), resolution_m=1.0, required=required)
+
+
+def test_icgc_classes_count_key_points_as_ground_and_facades_as_building(
+    tmp_path: Path,
+) -> None:
+    """The three ICGC classes PNOA does not have, against the PNOA reading.
+
+    Cell (0, 0) holds only a model key point (8), cell (0, 1) a roof plant
+    room (77) over ground, cell (0, 2) a facade point (76) over ground.
+    """
+    path = tmp_path / "icgc.laz"
+    laz_fixture.write_laz(
+        path,
+        np.array([0.5, 1.5, 1.5, 2.5, 2.5], dtype=np.float64),
+        np.array([3.5, 3.5, 3.5, 3.5, 3.5], dtype=np.float64),
+        np.array([7.0, 20.0, 5.0, 12.0, 5.0], dtype=np.float64),
+        np.array([8, 77, 2, 76, 2], dtype=np.uint8),
+        np.array([1, 1, 2, 1, 2], dtype=np.uint8),
+    )
+
+    pnoa = rasterize_lidar([path], BBOX, 1.0)
+    icgc = rasterize_lidar([path], BBOX, 1.0, classes=ICGC_CLASSES)
+
+    # PNOA ignores the key point (its DTM there is interpolated from the
+    # other two ground points) and reads both buildings as bare ground.
+    assert icgc.dtm[0, 0] == pytest.approx(7.0)
+    assert pnoa.dtm[0, 0] == pytest.approx(5.0)
+    assert icgc.landcover[0, 1] == Landcover.BUILDING
+    assert icgc.landcover[0, 2] == Landcover.BUILDING
+    assert pnoa.landcover[0, 1] == Landcover.GROUND
+    assert pnoa.landcover[0, 2] == Landcover.GROUND
+    # On the cells with a return the label moves and the surface does not (the
+    # empty ones copy the filled DTM, which the key point does change).
+    assert icgc.dsm[0, 1] == pnoa.dsm[0, 1] == pytest.approx(20.0)
+    assert icgc.dsm[0, 2] == pnoa.dsm[0, 2] == pytest.approx(12.0)
 
 
 def test_cube_scene_roundtrip(tmp_path: Path) -> None:
