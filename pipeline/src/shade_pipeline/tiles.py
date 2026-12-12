@@ -411,7 +411,11 @@ def _encode_png(
     image = Image.fromarray(index[state_tile], mode="P")
     image.putpalette(rgb)
     buffer = io.BytesIO()
-    image.save(buffer, format="PNG", optimize=True, transparency=trns)
+    # No ``optimize``: it searched for the smallest zlib stream and was half of
+    # a render once the warp got its cache back. Measured on one instant of
+    # montilla-test: 8.6 s -> 1.1 s for 11% more bytes (4.03 -> 4.46 MiB), with
+    # the same pixels. Accepted on 2026-12-12; PNG is lossless either way.
+    image.save(buffer, format="PNG", transparency=trns)
     return buffer.getvalue()
 
 
