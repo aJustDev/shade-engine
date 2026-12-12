@@ -431,11 +431,15 @@ def _as_dataset(
 ) -> Generator[rasterio.DatasetReader]:
     """A (bands, rows, cols) stack as an in-memory GTiff, open for reading.
 
-    In RAM and not on scratch, which was measured rather than assumed: the same
-    instant of ``cordoba-test`` renders in 68 s from a ``MemoryFile`` and in
-    137 s from a temporary GTiff. The warper re-reads blocks as it walks
-    neighbouring tiles, and paying the file system for that doubles the phase.
-    The cost is one extra copy of the stack while the pyramid is written, which
+    In RAM, for a reason that no longer holds. It was measured as 68 s from a
+    ``MemoryFile`` against 137 s from a temporary GTiff on ``cordoba-test``, but
+    with the block cache at 512 bytes (see :data:`GDAL_CACHE_MB`): the warper
+    re-decoded every block for every tile, and the file system paid for it
+    twice. With the real cache the two cost the same -- S8.2 measured -0.5% on
+    ``montilla-test`` and -0.2% on Montilla, same PMTiles -- and the file takes
+    this copy out of anonymous memory (Montilla's write phase, 1,391 to 891
+    MiB). S8.3 moves the stack to disk, strip by strip; until then the copy is
+    one extra stack while the pyramid is written, which
     :mod:`shade_pipeline.budget` prices.
 
     Tiled in ``TILE_SIZE`` blocks and not in GTiff's default strips: a strip is
