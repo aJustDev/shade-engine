@@ -45,7 +45,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import Final
+from typing import BinaryIO, Final
 
 import mercantile
 import numpy as np
@@ -548,6 +548,25 @@ def write_pyramids(
         )
 
 
+def _pmtiles_writer(handle: BinaryIO, spool_dir: Path | None) -> Writer:
+    """A PMTiles writer whose tile spool lives in ``spool_dir``, not in ``/tmp``.
+
+    The library's writer keeps every tile it is given in a ``TemporaryFile``
+    until ``finalize`` copies them after the directory, and that file goes to
+    the default temporary directory. Where ``/tmp`` is a tmpfs -- this machine:
+    29 GB -- those bytes are RAM that no process's peak shows, one archive per
+    output per worker, and a wide render pool can fill it (found in S8.3, fixed
+    in S8.4). The render units spool beside their stack, on disk; the output
+    is the same bytes either way.
+    """
+    writer = Writer(handle)
+    if spool_dir is not None:
+        writer.tile_f.close()
+        # Owned by the writer, like the one it replaces: finalize closes it.
+        writer.tile_f = tempfile.TemporaryFile(dir=spool_dir)  # noqa: SIM115
+    return writer
+
+
 def _warp_pyramids(
     outputs: Sequence[PyramidOutput],
     *,
@@ -558,12 +577,14 @@ def _warp_pyramids(
     bounds: Bbox,
     min_zoom: int,
     max_zoom: int,
+    spool_dir: Path | None = None,
 ) -> list[tuple[int, int]]:
     """The warp pass of :func:`write_pyramids`, from sources already open.
 
     The render units open their stacks from disk and come in here directly;
     :func:`write_pyramids` builds in-memory ones from arrays first. The caller
-    owns the GDAL environment.
+    owns the GDAL environment. ``spool_dir`` is where the PMTiles writers keep
+    tile bytes until they finalize (see :func:`_pmtiles_writer`).
     """
     west, south, east, north = bounds
     palettes = [palette_bytes(output.colors, output.states) for output in outputs]
@@ -590,7 +611,9 @@ def _warp_pyramids(
         # them apart. This is what makes resuming a render a question of
         # whether the path exists.
         partials = [output.path.with_name(output.path.name + PARTIAL_SUFFIX) for output in outputs]
-        writers = [Writer(stack.enter_context(open(path, "wb"))) for path in partials]
+        writers = [
+            _pmtiles_writer(stack.enter_context(open(path, "wb")), spool_dir) for path in partials
+        ]
         for zoom in range(min_zoom, max_zoom + 1):
             tiles = sorted(
                 mercantile.tiles(west, south, east, north, [zoom]),
@@ -970,6 +993,8 @@ def _write(
             bounds=job.bounds,
             min_zoom=job.min_zoom,
             max_zoom=job.max_zoom,
+            # The tile spool beside the stack, in the unit's own scratch.
+            spool_dir=fields_path.parent,
         )
     return [
         FileSummary(filename, written, skipped, (job.tiles_dir / filename).stat().st_size)

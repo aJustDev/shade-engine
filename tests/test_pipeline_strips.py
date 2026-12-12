@@ -6,6 +6,7 @@ them. These use non-square rasters several blocks tall, with the edges of the
 strips falling on purpose where the data is awkward (NaN holes, block borders).
 """
 
+import os
 import shutil
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from shade_pipeline.tiles import (
     RELIEF_SMOOTH_SIGMA_PX,
     RenderJob,
     _illumination_rows,
+    _pmtiles_writer,
     _write_stack,
 )
 
@@ -203,3 +205,21 @@ def test_signed_distance_by_strips_is_bit_exact(height: int | None) -> None:
     masks.append(single)
     for mask in masks:
         assert_array_equal(signed_distance_by_strips(mask, height), signed_distance(mask))
+
+
+def test_the_pmtiles_spool_lives_where_it_is_told(tmp_path: Path) -> None:
+    """The writer's tile spool goes to the unit's scratch, not the default /tmp.
+
+    Where /tmp is a tmpfs those bytes are RAM no process peak shows; a wide
+    render pool filled it with one archive per output per worker.
+    """
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    fd_dir = Path("/proc/self/fd")
+    if not fd_dir.exists():
+        pytest.skip("no procfs")
+    with open(tmp_path / "out.pmtiles", "wb") as handle:
+        writer = _pmtiles_writer(handle, spool)
+        target = os.readlink(fd_dir / str(writer.tile_f.fileno()))
+        writer.tile_f.close()
+    assert target.startswith(str(spool))
