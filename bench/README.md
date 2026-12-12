@@ -119,6 +119,19 @@ vegetation in the cube, in hours of shade per day over the declination ladder),
 `bench_s5_sanity.py` (is montilla-test's canopy typical, and how big is the
 horizon drop really).
 
+**S8, the memory ceiling.** `s8_render_peaks.py` (each render unit -- an
+instant, the three static sets, the graph's `compute_state_raster`, the two
+signed distances alone -- in its own process, with its peak split between the
+fields phase and the write phase), `s8_watch_rss.py` (anonymous and file-backed
+memory of a running build and of its sweep workers, sampled from outside, which
+the build's own `phase` events cannot see), `s8_fit.py` (base plus bytes per
+pixel through montilla-test and Montilla, Lucena as the residual, and the
+Barcelona prediction beside its real figures once they exist). Their inputs are
+the cities' own artifacts plus three isolated rebuilds:
+
+    .venv/bin/shade-engine run <city> --only build --lidar-dir data/lidar/<cache> \
+      --sweep-workers 16 --output-root data/s8/cities --data-root data/s8
+
 **S4, radius and step.** `bench_s4_timing.py` (the variants timed on a quiet
 machine), `bench_s4_sweep.py`, `bench_s4_verdict.py`, `bench_s4_blockers.py` (of
 the cells `geometric` skips, how many are the only blocker), `bench_s4_radius.py`
