@@ -426,21 +426,37 @@ def _as_dataset(
     count, rows, cols = bands.shape
     with MemoryFile() as memory:
         with memory.open(
-            driver="GTiff",
-            width=cols,
-            height=rows,
-            count=count,
-            dtype=bands.dtype.name,
-            crs=crs,
-            transform=transform,
-            nodata=nodata,
-            tiled=True,
-            blockxsize=TILE_SIZE,
-            blockysize=TILE_SIZE,
+            **_stack_profile(count, rows, cols, bands.dtype.name, transform, crs, nodata)
         ) as dataset:
             dataset.write(bands)
         with memory.open() as source:
             yield source
+
+
+def _stack_profile(
+    count: int, rows: int, cols: int, dtype: str, transform: Affine, crs: str, nodata: float | None
+) -> dict[str, object]:
+    """How a warp source is created, in memory or on disk: one profile for both.
+
+    The warper decides how to chunk and what counts as nodata from the source's
+    properties -- size, geotransform, dtype, band count, nodata, tiling -- and
+    never from how its bytes got there. Sharing this is what makes a stack
+    written strip by strip to disk the same source as one written whole to a
+    ``MemoryFile``, and so the same PMTiles.
+    """
+    return {
+        "driver": "GTiff",
+        "width": cols,
+        "height": rows,
+        "count": count,
+        "dtype": dtype,
+        "crs": crs,
+        "transform": transform,
+        "nodata": nodata,
+        "tiled": True,
+        "blockxsize": TILE_SIZE,
+        "blockysize": TILE_SIZE,
+    }
 
 
 @dataclass(frozen=True)
@@ -498,44 +514,68 @@ def write_pyramids(
     finalize an empty archive, and deduplication stores the shared blank
     PNG only once.
     """
+    # GDAL's block cache defaults to 5% of physical RAM *per process*, which on
+    # a render pool is several GiB of budget nobody asked for. Capped, but not
+    # removed: neighbouring tiles share source blocks, and without a cache the
+    # warper decodes them again for every tile (see shade_raster.GDAL_CACHE_MB).
+    with ExitStack() as stack:
+        stack.enter_context(block_cache_env())
+        fields_source = (
+            None
+            if continuous is None
+            else stack.enter_context(_as_dataset(continuous, transform, crs, float("nan")))
+        )
+        labels_source = (
+            None
+            if categorical is None
+            else stack.enter_context(_as_dataset(categorical, transform, crs, categorical_nodata))
+        )
+        return _warp_pyramids(
+            outputs,
+            fields_source=fields_source,
+            labels_source=labels_source,
+            categorical_nodata=categorical_nodata,
+            source_resolution=abs(transform.a),
+            bounds=bounds,
+            min_zoom=min_zoom,
+            max_zoom=max_zoom,
+        )
+
+
+def _warp_pyramids(
+    outputs: Sequence[PyramidOutput],
+    *,
+    fields_source: rasterio.DatasetReader | None,
+    labels_source: rasterio.DatasetReader | None,
+    categorical_nodata: float | None,
+    source_resolution: float,
+    bounds: Bbox,
+    min_zoom: int,
+    max_zoom: int,
+) -> list[tuple[int, int]]:
+    """The warp pass of :func:`write_pyramids`, from sources already open.
+
+    The render units open their stacks from disk and come in here directly;
+    :func:`write_pyramids` builds in-memory ones from arrays first. The caller
+    owns the GDAL environment.
+    """
     west, south, east, north = bounds
     palettes = [palette_bytes(output.colors, output.states) for output in outputs]
     indexes = [palette_index(output.states) for output in outputs]
     invisible = [transparent_states(output.colors, output.states) for output in outputs]
     counts = [[0, 0] for _ in outputs]
-    source_resolution = abs(transform.a)
-    # GDAL's block cache defaults to 5% of physical RAM *per process*, which on
-    # a render pool is several GiB of budget nobody asked for. Capped, but not
-    # removed: neighbouring tiles share source blocks, and without a cache the
-    # warper decodes them again for every tile (see shade_raster.GDAL_CACHE_MB).
-    stack_env = block_cache_env()
     ground_scale = math.cos(math.radians((south + north) / 2.0))
+    sources: list[tuple[rasterio.DatasetReader, bool, float | None]] = []
+    if fields_source is not None:
+        sources.append((fields_source, True, float("nan")))
+    if labels_source is not None:
+        # Nodata is the caller's call, and the two paths need opposite
+        # answers: a lone state raster wants STATE_OUTSIDE beyond its edge,
+        # while the render path must NOT mask 255, which is a real blocker
+        # class (NO_BLOCKER). There the continuous NaN marks what is off
+        # the raster, so the fill value never gets read.
+        sources.append((labels_source, False, categorical_nodata))
     with ExitStack() as stack:
-        stack.enter_context(stack_env)
-        sources: list[tuple[rasterio.DatasetReader, bool, float | None]] = []
-        if continuous is not None:
-            sources.append(
-                (
-                    stack.enter_context(_as_dataset(continuous, transform, crs, float("nan"))),
-                    True,
-                    float("nan"),
-                )
-            )
-        if categorical is not None:
-            # Nodata is the caller's call, and the two paths need opposite
-            # answers: a lone state raster wants STATE_OUTSIDE beyond its edge,
-            # while the render path must NOT mask 255, which is a real blocker
-            # class (NO_BLOCKER). There the continuous NaN marks what is off
-            # the raster, so the fill value never gets read.
-            sources.append(
-                (
-                    stack.enter_context(
-                        _as_dataset(categorical, transform, crs, categorical_nodata)
-                    ),
-                    False,
-                    categorical_nodata,
-                )
-            )
         # Written under a scratch name and renamed once finalized, so the real
         # filename only ever exists on a complete archive. A PMTiles writer
         # lays its directory down in `finalize`, which means an interrupted
@@ -577,8 +617,8 @@ def write_pyramids(
                     )
                     for source, smooth, nodata in sources
                 ]
-                fields = vrts[0] if continuous is not None else None
-                labels = vrts[-1] if categorical is not None else None
+                fields = vrts[0] if fields_source is not None else None
+                labels = vrts[-1] if labels_source is not None else None
                 for tile in tiles:
                     window = Window(
                         (tile.x - x0) * TILE_SIZE,
