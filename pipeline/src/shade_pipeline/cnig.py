@@ -14,6 +14,21 @@ captcha (verified 2026-07-11, re-verified 2026-08-13 after a change):
 - ``POST descargaDir`` with form field ``secDescDirLA=<sec>`` streams the
   LAZ. GET is rejected with 403.
 
+Since 2026-12 (seen on the 12th) the center also drops the connection,
+before sending any response, when the ``User-Agent`` is the default of a
+known HTTP library (``python-httpx/...``, ``curl/...``); any other string
+passes, browser or not. The driver therefore sends its own
+:data:`USER_AGENT`: a plain client name, not a browser impersonation.
+
+And since the same month the download itself is gated by Google reCAPTCHA
+v3: the viewer asks ``preAutorizarDescarga`` for a per-file authorization
+with a token only a scored browser obtains, and ``descargaDir`` answers 403
+without it. That is a deliberate anti-automation control, so the driver does
+not work around it: the catalog still answers, the download fails with a
+:class:`CnigError` that says so, and the tiles have to come from elsewhere
+(by hand, or from a regional mirror such as the ICGC for Catalonia) through
+``--lidar-dir``.
+
 Those endpoints have no stability contract, so this driver is built to
 break loudly: any parse or validation failure raises :class:`CnigError`
 with manual-download instructions. Downloads are resumable -- every tile
@@ -47,6 +62,7 @@ from shade_pipeline.sources import CoverageError, LocalDirectory
 SEARCH_URL: Final = "https://centrodedescargas.cnig.es/CentroDescargas/archivosSerie"
 DOWNLOAD_URL: Final = "https://centrodedescargas.cnig.es/CentroDescargas/descargaDir"
 PAGE_SIZE: Final = 20
+USER_AGENT: Final = "pnoa-lidar-client/1.0"
 LAZ_MAGIC: Final = b"LASF"
 
 # Tile side in km per catalog series (LIDAR = 1st coverage, LIDA2 = 2nd, LIDA3 = 3rd).
@@ -139,6 +155,20 @@ def bbox_polygon_wgs84(bbox: Bbox, crs: str) -> str:
     return json.dumps({"type": "FeatureCollection", "features": [feature]}, separators=(",", ":"))
 
 
+def new_client() -> httpx.Client:
+    """The client the driver opens when none is injected.
+
+    Long read timeout because a tile is ~70 MB from a free public service,
+    and an explicit ``User-Agent`` because the center drops the default
+    ``python-httpx`` one (see the module docstring).
+    """
+    return httpx.Client(
+        timeout=httpx.Timeout(30.0, read=300.0),
+        follow_redirects=True,
+        headers={"User-Agent": USER_AGENT},
+    )
+
+
 def _is_valid_laz(path: Path) -> bool:
     try:
         with path.open("rb") as fh:
@@ -181,8 +211,7 @@ class CnigSource:
             if self._client is not None:
                 self._download(self._client, bbox, buffer_m, missing)
             else:
-                timeout = httpx.Timeout(30.0, read=300.0)
-                with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+                with new_client() as client:
                     self._download(client, bbox, buffer_m, missing)
         return LocalDirectory(self.cache_dir).files_covering(bbox, buffer_m)
 
@@ -272,6 +301,19 @@ class CnigSource:
                 response.raise_for_status()
                 for chunk in response.iter_bytes():
                     fh.write(chunk)
+        except httpx.HTTPStatusError as exc:
+            part.unlink(missing_ok=True)
+            if exc.response.status_code == 403:
+                # Retrying cannot help: the 403 is the reCAPTCHA gate, not a hiccup.
+                raise CnigError(
+                    f"CNIG refused {name} with 403: since 2026-12 every download needs "
+                    "a reCAPTCHA token that only a browser obtains (see the module "
+                    "docstring), so this driver can no longer download; " + _MANUAL_FALLBACK
+                ) from exc
+            raise CnigError(
+                f"downloading {name} failed ({exc}); tiles already validated under "
+                f"{self.cache_dir} are kept and rerunning resumes from them; " + _MANUAL_FALLBACK
+            ) from exc
         except httpx.HTTPError as exc:
             part.unlink(missing_ok=True)
             raise CnigError(
@@ -293,10 +335,12 @@ __all__ = [
     "PAGE_SIZE",
     "SEARCH_URL",
     "TILE_KM",
+    "USER_AGENT",
     "CnigError",
     "CnigSource",
     "bbox_polygon_wgs84",
     "expected_tiles",
+    "new_client",
     "parse_catalog_page",
     "parse_tile_name",
 ]

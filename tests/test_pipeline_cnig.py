@@ -9,10 +9,12 @@ import pytest
 
 import laz_fixture
 from shade_pipeline.cnig import (
+    USER_AGENT,
     CnigError,
     CnigSource,
     bbox_polygon_wgs84,
     expected_tiles,
+    new_client,
     parse_tile_name,
 )
 from shade_pipeline.rasterize import LIDAR_CLASS_GROUND
@@ -124,6 +126,18 @@ def test_bbox_polygon_wgs84_lonlat_order() -> None:
     assert 37.5 < lat < 38.0  # ...and ~37.9 N; swapped axes would fail both
 
 
+def test_own_client_does_not_send_the_library_user_agent() -> None:
+    """The center drops ``python-httpx/...`` since 2026-12 before answering.
+
+    Every other test injects a mock client, so this is the only guard on the
+    client the driver opens for real.
+    """
+    with new_client() as client:
+        agent = client.headers["User-Agent"]
+    assert agent == USER_AGENT
+    assert not agent.lower().startswith(("python-httpx", "curl"))
+
+
 def test_downloads_and_selects_tiles(tmp_path: Path) -> None:
     fake = _full_fake(tmp_path)
     cache = tmp_path / "cache"
@@ -187,6 +201,25 @@ def test_download_not_lasf_fails_keeping_cache(tmp_path: Path) -> None:
     first = _tile_name(341, 4194)
     assert (cache / first).read_bytes()[:4] == b"LASF"  # completed work survives
     assert not list(cache.glob("*.part"))  # no half-written leftovers
+
+
+def test_download_403_says_it_is_the_recaptcha_gate(tmp_path: Path) -> None:
+    """Since 2026-12 the center answers 403 to every download without a token.
+
+    The generic "rerun to retry" message would send the operator into a loop
+    that cannot succeed, so the 403 gets its own explanation.
+    """
+    fake = _full_fake(tmp_path)
+
+    def gated(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("descargaDir"):
+            return httpx.Response(403)
+        return fake.handler(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(gated))
+    source = CnigSource(tmp_path / "cache", "EPSG:25830", client=client, throttle_s=0.0)
+    with pytest.raises(CnigError, match="reCAPTCHA"):
+        source.files_covering(BBOX, BUFFER)
 
 
 def test_missing_tile_raises_coverage_error(tmp_path: Path) -> None:
