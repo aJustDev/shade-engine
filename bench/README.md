@@ -140,6 +140,12 @@ the cities' own artifacts plus three isolated rebuilds:
     .venv/bin/shade-engine run <city> --only build --lidar-dir data/lidar/<cache> \
       --sweep-workers 16 --output-root data/s8/cities --data-root data/s8
 
+`lidar_class_shares.py` counts the share of each point class per LiDAR sheet.
+It is how two ICGC sheets of Barcelona turned out to carry no building class at
+all, after the render, and it takes two minutes to run before the build:
+
+    uv run python bench/lidar_class_shares.py data/lidar/barcelona --workers 12
+
 **S4, radius and step.** `bench_s4_timing.py` (the variants timed on a quiet
 machine), `bench_s4_sweep.py`, `bench_s4_verdict.py`, `bench_s4_blockers.py` (of
 the cells `geometric` skips, how many are the only blocker), `bench_s4_radius.py`
