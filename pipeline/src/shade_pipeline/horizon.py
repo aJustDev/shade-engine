@@ -452,9 +452,15 @@ def _sweep_parallel(jobs: list[Window], workers: int) -> Generator[SweptTile]:
         max_workers=workers, mp_context=multiprocessing.get_context("fork")
     )
     try:
-        futures = [executor.submit(_sweep_tile, job) for job in jobs]
+        # The futures go straight into as_completed and are never named here,
+        # and that is the point: a Future keeps its result, and as_completed
+        # drops each one as it yields it, but a list kept by the caller does
+        # not. Until 2026-12-12 it was kept, so the parent held every finished
+        # tile's three cubes until the sweep ended, on top of the memmap they
+        # had already been written to: 4.6 GiB at the end of Montilla's sweep,
+        # ~30 GiB projected for Barcelona's (shade-docs: milestones/fase-13).
         try:
-            for future in as_completed(futures):
+            for future in as_completed([executor.submit(_sweep_tile, job) for job in jobs]):
                 yield future.result()
         except BrokenProcessPool as exc:
             raise RuntimeError(

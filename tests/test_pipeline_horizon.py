@@ -1,7 +1,9 @@
 """The production horizon sweep against the brute-force oracle from core."""
 
+import gc
 import math
 import os
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -224,6 +226,36 @@ def test_dead_worker_fails_the_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
     params = HorizonParams(max_distance_m=20.0, tile_size=48, workers=2)
     with pytest.raises(RuntimeError, match="worker died"):
         compute_horizon_tiled(dsm, dtm, synthetic.cube_landcover(), 1.0, params)
+
+
+def test_the_parallel_sweep_lets_go_of_written_tiles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tile written to the cubes is freed; the parent never hoards them.
+
+    Each Future keeps its result, so a list of them held every finished tile's
+    three cubes until the sweep ended: the parent grew by ~48 MiB per 512 px
+    tile, 4.6 GiB on Montilla and ~30 GiB projected on Barcelona, with the
+    output unchanged -- which is why only a memory measurement found it. The
+    watcher counts, as each new tile arrives, how many earlier ones are still
+    alive: one is fine (the collector's loop variables hold it until the next
+    iteration), more is the leak.
+    """
+    original = horizon_module._sweep_parallel
+    alive: list[weakref.ref[np.ndarray]] = []
+    retained: list[int] = []
+
+    def watched(jobs: list[tuple[int, int, int, int]], workers: int):  # type: ignore[no-untyped-def]
+        for tile in original(jobs, workers):
+            gc.collect()
+            retained.append(sum(ref() is not None for ref in alive))
+            alive.append(weakref.ref(tile[1]))
+            yield tile
+
+    monkeypatch.setattr(horizon_module, "_sweep_parallel", watched)
+    dsm, dtm = synthetic.cube_scene()
+    params = HorizonParams(max_distance_m=20.0, tile_size=24, workers=2)
+    compute_horizon_tiled(dsm, dtm, synthetic.cube_landcover(), 1.0, params)
+    assert len(alive) >= 4
+    assert max(retained) <= 1
 
 
 def test_sweep_refuses_workers_that_do_not_fit(monkeypatch: pytest.MonkeyPatch) -> None:
