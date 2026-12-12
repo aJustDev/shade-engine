@@ -5,17 +5,19 @@ timezone: Europe/Madrid
 crs:
   EPSG:25831 # UTM 31N ETRS89. OJO: Barcelona NO esta en el huso 30 como
   #   Cordoba y Montilla; con 25830 el bbox cae en el mar.
-# Recorte de prueba de 1500 x 1000 m del Eixample, centrado en la Sagrada
-# Familia (2.1744 E, 41.4036 N). Elegido pequeno a proposito: la manzana
-# Cerda es rejilla regular y edificio alto, asi que la sombra se lee bien
-# aunque el area sea minima.
-bbox: [430241, 4583391, 431741, 4584391]
+# Termino municipal entero (limites AMB, Guia AMB Municipi 2006): 100,7 km2
+# en una caja de 238,6 Mpx. La caja la estira el sur (puerto y Zona Franca) y
+# la pieza separada de 2,2 km2 al oeste; sin esta ultima serian 214,8 Mpx.
+# Hasta 2026-12-12 era un recorte de prueba de 1500 x 1000 m del Eixample
+# (bbox [430241, 4583391, 431741, 4584391]).
+bbox: [420803, 4574615, 435311, 4591059]
+area: cities/barcelona/area.geojson
 resolution_m: 1.0
 horizon_sectors: 64
 horizon_max_distance_m: 500 # radio del barrido; tambien buffer del bbox
 sources:
   lidar: pnoa # driver de descarga (CnigSource)
-  pnoa_series: LIDA3 # sondeo 2026-08-16: 12/12 teselas en catalogo
+  pnoa_series: LIDA3 # sondeo 2026-08-16: 12/12 teselas del recorte del Eixample en catalogo
   lidar_coverage: PNOA 3a cobertura, vuelo CAT 2021, clasificacion NPC02 # informativo
 attribution:
   - Obra derivada de PNOA-cob3 2021 CC-BY 4.0 scne.es
