@@ -191,9 +191,27 @@ def build_section() -> None:
                 for city, peaks in measured.items()
                 if name in peaks and city != TARGET
             }
-            if not all(city in points for city in FIT):
-                continue
             real = measured.get(TARGET, {}).get(name, {}).get(metric)
+            missing = [city for city in FIT if city not in points]
+            if missing:
+                # A phase shorter than the sampling interval leaves no sample
+                # in the small city. Skipping it in silence is how the first
+                # S8.0 prediction lost declutter, the real peak of Barcelona's
+                # build (12.8 GiB): say so, and price it by the plain ratio of
+                # the largest city, which is what got it right afterwards.
+                if FIT[1] in points and metric == "total_anon":
+                    x, y = points[FIT[1]]
+                    predicted = y / x * target_x
+                    real_text = (
+                        "" if real is None else f" | real {real:.0f} ({pct(real, predicted)})"
+                    )
+                    print(
+                        f"{name} {metric}: no samples in {', '.join(missing)}; ratio of "
+                        f"{FIT[1]} {y * MIB / (x * 1e6):.1f} B/px -> {TARGET} {predicted:.0f} MiB"
+                        f"{real_text}"
+                    )
+                    gate = max(gate, predicted)
+                continue
             predicted = report(f"{name} {metric}", points, target_x, real)
             if metric == "total_anon":
                 gate = max(gate, predicted)

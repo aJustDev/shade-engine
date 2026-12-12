@@ -126,7 +126,10 @@ fields phase and the write phase), `s8_watch_rss.py` (anonymous and file-backed
 memory of a running build and of its sweep workers, sampled from outside, which
 the build's own `phase` events cannot see), `s8_fit.py` (base plus bytes per
 pixel through montilla-test and Montilla, Lucena as the residual, and the
-Barcelona prediction beside its real figures once they exist). Their inputs are
+Barcelona prediction beside its real figures once they exist; a phase too short
+to sample in the small city is priced by Montilla's ratio and said so, never
+skipped), `s8_coast_fill.py` (the coastal DTM fill of ADR-031 alone, on
+Barcelona's padded shape). Their inputs are
 the cities' own artifacts plus three isolated rebuilds:
 
     .venv/bin/shade-engine run <city> --only build --lidar-dir data/lidar/<cache> \
