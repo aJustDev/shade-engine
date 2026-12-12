@@ -142,19 +142,71 @@ def write_mask_distances(artifact_dir: str | Path, work_dir: str | Path) -> None
     :func:`read_shade_fields` builds.
 
     ``.npy`` rather than GeoTIFF: the round trip is exact with no GDAL in the
-    way, :func:`load_mask_distances` memmaps it so parallel workers share the
-    pages instead of each holding a copy, and a strip of rows is a slice. It is
-    a working file, not an artifact: the caller owns ``work_dir`` and keeps it
-    out of what gets published.
+    way, and a strip of rows is one contiguous read (:func:`read_npy_rows`). It
+    is a working file, not an artifact: the caller owns ``work_dir`` and keeps
+    it out of what gets published.
+
+    The distance is global -- a pixel's value depends on the nearest boundary
+    however far it is -- so it cannot go by strips like the rest of the render
+    (``shade-docs: learning/algebra-de-mapas.md``), and after S8.3 this is the
+    peak of a whole render. :func:`signed_distance_by_strips` keeps it to the
+    feature transform plus one strip.
     """
     directory, work = Path(artifact_dir), Path(work_dir)
-    with rasterio.open(directory / LANDCOVER_FILENAME) as src:
+    with block_cache_env(), rasterio.open(directory / LANDCOVER_FILENAME) as src:
         roof = src.read()[0] == Landcover.BUILDING
-    np.save(work / ROOF_DISTANCE_FILENAME, signed_distance(roof))
+    np.save(work / ROOF_DISTANCE_FILENAME, signed_distance_by_strips(roof))
     del roof
-    with rasterio.open(directory / CANOPY_FILENAME) as src:
+    with block_cache_env(), rasterio.open(directory / CANOPY_FILENAME) as src:
         canopy = src.read()[0] != 0
-    np.save(work / CANOPY_DISTANCE_FILENAME, signed_distance(canopy))
+    np.save(work / CANOPY_DISTANCE_FILENAME, signed_distance_by_strips(canopy))
+
+
+def signed_distance_by_strips(
+    mask: npt.NDArray[np.bool_], strip_rows: int | None = None
+) -> npt.NDArray[np.float32]:
+    """:func:`signed_distance`, bit for bit, at ~14 B per pixel instead of ~34.
+
+    ``distance_transform_edt`` peaks at about 34 B per pixel: an int64 copy of
+    the input, the int32 feature transform (the nearest boundary pixel of
+    every pixel, two coordinates), the indices subtracted from it, and the
+    float64 squares while the transform is still alive. Only the feature
+    transform is global. The distance itself is local once that is known --
+    ``sqrt(dr**2 + dc**2)`` from each pixel to its nearest boundary pixel --
+    so it is asked for alone and the rest is done a strip of rows at a time.
+
+    Exact, not close: it is scipy's own arithmetic in scipy's own order. The
+    offsets are int32 differences, the squares of integers are exact in
+    float64, the sum of two is ``dt[0] + dt[1]`` either way, and the square
+    root is correctly rounded; then float32, and inside minus outside in
+    float32, as :func:`signed_distance` does. A test holds the two against
+    each other on non-square masks.
+    """
+    rows, cols = mask.shape
+    height = strip_rows or strips.strip_rows(rows, cols)
+    distance = np.empty((rows, cols), dtype=np.float32)
+    feature = ndimage.distance_transform_edt(mask, return_distances=False, return_indices=True)
+    for start, stop in strips.strip_spans(rows, height):
+        distance[start:stop] = _feature_distance_rows(feature, start, stop)
+    del feature
+    feature = ndimage.distance_transform_edt(~mask, return_distances=False, return_indices=True)
+    for start, stop in strips.strip_spans(rows, height):
+        distance[start:stop] -= _feature_distance_rows(feature, start, stop)
+    return distance
+
+
+def _feature_distance_rows(
+    feature: npt.NDArray[np.int32], start: int, stop: int
+) -> npt.NDArray[np.float32]:
+    """Euclidean distance to the nearest feature for rows ``start:stop``, as scipy does it."""
+    row_index = np.arange(start, stop, dtype=feature.dtype)[:, np.newaxis]
+    col_index = np.arange(feature.shape[2], dtype=feature.dtype)[np.newaxis, :]
+    drow = (feature[0, start:stop] - row_index).astype(np.float64)
+    dcol = (feature[1, start:stop] - col_index).astype(np.float64)
+    np.multiply(drow, drow, drow)
+    np.multiply(dcol, dcol, dcol)
+    rows_distance: npt.NDArray[np.float32] = np.sqrt(drow + dcol).astype(np.float32)
+    return rows_distance
 
 
 def load_mask_distances(

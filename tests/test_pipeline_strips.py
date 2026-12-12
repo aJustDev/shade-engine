@@ -25,6 +25,8 @@ from shade_pipeline.shade_raster import (
     compute_state_raster,
     npy_shape,
     read_npy_rows,
+    signed_distance,
+    signed_distance_by_strips,
 )
 from shade_pipeline.tiles import (
     RELIEF_SMOOTH_SIGMA_PX,
@@ -184,3 +186,20 @@ def test_a_copied_city_without_coverage_reads_as_all_covered(
     assert not (target / artifacts.COVERAGE_FILENAME).exists()
     with InstantSources(target, SUN) as sources:
         assert sources.coverage is None
+
+
+@pytest.mark.parametrize("height", [1, 7, None])
+def test_signed_distance_by_strips_is_bit_exact(height: int | None) -> None:
+    """The parent's distance by strips, against scipy's whole transform."""
+    rng = np.random.default_rng(29)
+    masks = [
+        rng.random((ROWS, COLS)) < 0.05,  # sparse blobs: long distances
+        rng.random((ROWS, COLS)) < 0.6,  # dense: short ones
+        np.zeros((ROWS, COLS), dtype=bool),  # no mask at all
+        np.ones((ROWS, COLS), dtype=bool),  # nothing but mask
+    ]
+    single = np.zeros((ROWS, COLS), dtype=bool)
+    single[ROWS - 3, 2] = True  # one pixel in a corner
+    masks.append(single)
+    for mask in masks:
+        assert_array_equal(signed_distance_by_strips(mask, height), signed_distance(mask))
