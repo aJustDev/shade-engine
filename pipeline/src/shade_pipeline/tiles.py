@@ -684,7 +684,7 @@ class RenderJob:
     when: datetime | None = None
     sun: SunPosition | None = None
     static: str | None = None
-    distances_dir: Path | None = None
+    work_dir: Path | None = None
     """Where :func:`write_mask_distances` left the roof and crown distances.
 
     `build_tiles` fills it in, once per render; None makes the unit compute
@@ -956,8 +956,8 @@ def _mask_distance(
     crown: bool,
 ) -> npt.NDArray[np.float32]:
     """One of the two signed distances: read if the render left it, computed if not."""
-    if job.distances_dir is not None:
-        roof, canopy = load_mask_distances(job.distances_dir)
+    if job.work_dir is not None:
+        roof, canopy = load_mask_distances(job.work_dir)
         return canopy if crown else roof
     with rasterio.open(Path(job.artifact_dir) / filename) as src:
         mask = mask_of(src.read()[0])
@@ -1085,7 +1085,7 @@ def _render_instant(job: RenderJob) -> RenderResult:
     assert job.when is not None and job.sun is not None  # the parent validated both
     start = time.monotonic()
     directory = Path(job.artifact_dir)
-    fields = read_shade_fields(directory, job.sun, job.distances_dir)
+    fields = read_shade_fields(directory, job.sun, job.work_dir)
     continuous = np.stack(
         [fields.margin, fields.margin_noveg, fields.roof_distance, fields.canopy_distance]
     )
@@ -1331,7 +1331,7 @@ def build_tiles(
                 "roof and crown distances computed once in "
                 f"{format_duration(time.monotonic() - distances_start)}"
             )
-            pending = [replace(job, distances_dir=Path(work)) for job in pending]
+            pending = [replace(job, work_dir=Path(work)) for job in pending]
         producer: Generator[RenderResult] = (
             (render_unit(job) for job in pending)
             if workers == 1

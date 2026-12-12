@@ -225,7 +225,7 @@ def compose_state(
 
 
 def read_shade_fields(
-    artifact_dir: str | Path, sun: SunPosition, distances_dir: str | Path | None = None
+    artifact_dir: str | Path, sun: SunPosition, work_dir: str | Path | None = None
 ) -> ShadeFields:
     """Every continuous field one instant needs, at the artifacts' resolution.
 
@@ -234,7 +234,7 @@ def read_shade_fields(
     compare them against the sun. That comparison is the caller's, and doing
     it later is what buys the sub-pixel boundary.
 
-    ``distances_dir`` holds the two signed distances already computed by
+    ``work_dir`` holds the two signed distances already computed by
     :func:`write_mask_distances`, which is how the tile render calls this: they
     do not depend on the sun. Without it they are computed here, the original
     path, kept so the two can be compared and for one-off callers.
@@ -292,8 +292,8 @@ def read_shade_fields(
             f"{canopy_path} missing; artifacts predate the canopy mask -- "
             "run `shade-engine canopy <city>` to derive it"
         )
-    if distances_dir is not None:
-        roof_distance, canopy_distance = load_mask_distances(distances_dir)
+    if work_dir is not None:
+        roof_distance, canopy_distance = load_mask_distances(work_dir)
     else:
         with rasterio.open(canopy_path) as src:
             canopy = src.read()[0] != 0

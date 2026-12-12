@@ -122,7 +122,7 @@ def run_unit(city: str, unit: str) -> dict[str, object]:
         when=when if unit == "instant" else None,
         sun=sun if unit == "instant" else None,
         static=unit if unit in ("canopy", "buildings", "relief") else None,
-        distances_dir=work,
+        work_dir=work,
     )
 
     base = status()

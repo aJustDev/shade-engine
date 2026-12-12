@@ -779,7 +779,7 @@ def test_distances_computed_once_render_the_same_bytes(built_city: Path, tmp_pat
     west, south, east, north = bounds_wgs84(metadata.crs, metadata.bbox)
     sun = sun_position((south + north) / 2.0, (west + east) / 2.0, WINTER_NOON)
     rendered = {}
-    for name, distances_dir in (("computed", None), ("read", work)):
+    for name, work_dir in (("computed", None), ("read", work)):
         tiles_dir = tmp_path / name
         tiles_dir.mkdir()
         common = {
@@ -792,7 +792,7 @@ def test_distances_computed_once_render_the_same_bytes(built_city: Path, tmp_pat
             "max_zoom": 18,
             "city_name": CUBE_CITY.name,
             "attribution": tuple(metadata.attribution),
-            "distances_dir": distances_dir,
+            "work_dir": work_dir,
         }
         render_unit(RenderJob(**common, when=WINTER_NOON, sun=sun))
         for static in STATIC_FILENAMES:
