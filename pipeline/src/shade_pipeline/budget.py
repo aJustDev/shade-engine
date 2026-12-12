@@ -13,9 +13,12 @@ the host view when they are absent (a laptop, a plain systemd scope).
 """
 
 import os
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final
+
+from shade_pipeline import strips
 
 CGROUP_ROOT: Final = Path("/sys/fs/cgroup")
 HEADROOM: Final = 0.8
@@ -184,49 +187,118 @@ def estimate_sweep_worker_bytes(sectors: int, tile_size: int, pad_px: int) -> in
     return cubes + surfaces + working + in_flight
 
 
-TILES_BYTES_PER_PIXEL: Final = 51
-"""Peak bytes per raster pixel while one unit renders.
+TILES_STRIP_BYTES_PER_PIXEL: Final = 40
+"""Peak bytes one render worker adds per pixel of the strip it is working on.
 
-**Measured, not derived.** Montilla, 2026-09-04, twelve workers over a
-4253 x 6414 px raster (27.3 Mpx), read from ``/proc/<pid>/status`` while they
-ran: 1.0 to 1.3 GiB of PSS in steady state and **1.61 to 1.66 GiB of VmHWM**,
-the peak. Minus the base below that is 49 to 50 bytes per pixel, and 51
-covers the largest of the twelve. The
-derivation that used to sit here summed the arrays it knew about to 34 --
-four float32 fields, two uint8 labels, the float64 ``distance_transform_edt``
-insists on, the relief unit's pair -- and missed a third of the peak, which is
-what a derivation of a transient does. The peak is the state raster, five
-seconds of each unit's eight minutes; the rest of the time a worker sits at
-two thirds of it, which is why sixteen gigabytes looked fine on a monitor
-while the budget was really twenty.
+Since S8.3 a worker never holds a whole-city array: it produces an instant's
+fields a strip of rows at a time into a stack on disk and warps from there,
+so its peak follows the *strip*, not the city. Measured on Montilla
+(2026-12-12, one instant, ``bench/s8_render_peaks.py`` sweeping the strip
+height): ``VmHWM`` of 535, 553, 637, 941 and 1,190 MiB at strips of 2.2, 4.4,
+6.5, 13.1 and 27.3 Mpx. The write phase holds a floor of ~530 MiB (GDAL's
+cache, the warper, the PMTiles writer), and the fields phase grows 33 to 44 B
+per strip pixel, not quite linearly. The line through the first and the
+fourth point covers all five: 40 B per pixel over :data:`TILES_BASE_BYTES`,
+11% above Montilla at its default strip.
 
-Nothing here scales with zoom: the tile grid never exists as an array, only
-256 px windows do. ``build_tiles`` prints the peak it actually saw against
-this model at the end of every render, so the next drift is a line in a log
-and not a bad afternoon.
+The relief unit, which reads a halo of DSM rows and computes the hillshade
+per strip, lands at the same height (635 MiB on Montilla). ``build_tiles``
+still prints the peak it saw against this model at the end of every render.
+
+Before S8.3 the model was 51 B per pixel of the *bbox*, measured on twelve
+Montilla workers on 2026-09-04: 1.6 GiB a worker there, and 11.7 GiB in
+Barcelona, which is what capped the phase at a few workers per machine.
 """
-TILES_BASE_BYTES: Final = 360 * 1024 * 1024
-"""What one render worker costs before any city-sized array exists.
-
-Interpreter, numpy, rasterio and GDAL are ~180 MiB of it, GDAL's block cache
-64 MiB -- pinned by ``shade_raster.GDAL_CACHE_MB`` rather than left at its default of
-5% of physical RAM, precisely so this stays a constant instead of a fraction of
-whatever machine is running -- and the rest is headroom. (Until 2026-12-12 the
-cache was really 512 bytes, so the measurements behind this constant never
-included it; with 64 MiB ``montilla-test`` peaks at 413 MiB against 422
-modelled.) Neither term grows with the zoom: the
-tile grid never exists as an array, only 256 px windows do.
+TILES_BASE_BYTES: Final = 460 * 1024 * 1024
+"""What one render worker costs over its strip: interpreter, libraries, the
+64 MiB GDAL block cache (``shade_raster.GDAL_CACHE_MB``), the warp buffers
+and the PMTiles writer. The intercept of the line in
+:data:`TILES_STRIP_BYTES_PER_PIXEL`; none of it grows with the city or the zoom.
 """
 
 
 def estimate_tiles_worker_bytes(rows: int, cols: int) -> int:
-    """Peak memory of one tile-render worker: one instant's rasters plus the base.
+    """Peak memory of one tile-render worker: one strip's fields plus the base.
 
-    Unlike the sweep, whose footprint is set by knobs, this one is fixed by the
-    city: an instant holds whole-raster arrays and nothing chunks them. That is
-    why the tile phase is bound by RAM and the sweep by cores.
+    The strip is :func:`strips.strip_rows` rows of the city's full width, so
+    a taller city costs nothing more and a wider one costs more only past the
+    512-row floor (16,384 columns). The phase is now bound by cores and disk,
+    not by RAM; see :func:`estimate_stack_disk_bytes`.
     """
-    return TILES_BYTES_PER_PIXEL * rows * cols + TILES_BASE_BYTES
+    strip_px = strips.strip_rows(rows, cols) * cols
+    return TILES_STRIP_BYTES_PER_PIXEL * strip_px + TILES_BASE_BYTES
+
+
+MASK_DISTANCES_BYTES_PER_PIXEL: Final = 16
+"""Bytes per city pixel of the render's one global computation, in the parent.
+
+The roof and crown signed distances need the whole raster
+(:func:`shade_raster.signed_distance_by_strips`): the feature transform, the
+mask and the result, ~14 B per pixel, plus :data:`MASK_DISTANCES_STRIP_BYTES_PER_PIXEL`
+of float64 temporaries per strip pixel. Measured 2026-12-12: 275, 626 and 776
+MiB on montilla-test, Lucena and Montilla. After S8.3 this is the peak of a
+whole render: ~4 GiB in Barcelona, against ~0.75 GiB per worker.
+"""
+MASK_DISTANCES_STRIP_BYTES_PER_PIXEL: Final = 32
+MASK_DISTANCES_BASE_BYTES: Final = 256 * 1024 * 1024
+
+
+def estimate_mask_distances_bytes(rows: int, cols: int) -> int:
+    """Peak memory of computing the two signed distances once, in the parent."""
+    strip_px = strips.strip_rows(rows, cols) * cols
+    return (
+        MASK_DISTANCES_BYTES_PER_PIXEL * rows * cols
+        + MASK_DISTANCES_STRIP_BYTES_PER_PIXEL * strip_px
+        + MASK_DISTANCES_BASE_BYTES
+    )
+
+
+STATE_RASTER_STRIP_BYTES_PER_PIXEL: Final = 32
+STATE_RASTER_BASE_BYTES: Final = 256 * 1024 * 1024
+
+
+def estimate_state_raster_bytes(rows: int, cols: int) -> int:
+    """Peak memory of one :func:`shade_raster.compute_state_raster` pass.
+
+    The 1 B per pixel it returns, plus one strip of interpolation. Measured
+    2026-12-12: 248, 419 and 426 MiB on montilla-test, Lucena and Montilla
+    (897 MiB on Montilla before S8.3, when the whole city was interpolated at
+    once). The graph runs 83 of these in a row in one process.
+    """
+    strip_px = strips.strip_rows(rows, cols) * cols
+    return rows * cols + STATE_RASTER_STRIP_BYTES_PER_PIXEL * strip_px + STATE_RASTER_BASE_BYTES
+
+
+STACK_DISK_BYTES_PER_PIXEL: Final = 4 * 4 + 2
+"""Disk one render unit's stack takes, per city pixel: four float32 fields and
+two uint8 labels (the instant, the largest unit). ~4.3 GB in Barcelona.
+"""
+
+
+def estimate_stack_disk_bytes(rows: int, cols: int) -> int:
+    """Scratch disk one render worker holds while a unit is in flight."""
+    return STACK_DISK_BYTES_PER_PIXEL * rows * cols
+
+
+class ScratchSpaceError(ValueError):
+    """The render's work directory cannot hold the stacks of the workers asked for."""
+
+
+def check_scratch_space(path: Path, needed_bytes: int, hint: str = "") -> None:
+    """Raise unless the filesystem under ``path`` has ``needed_bytes`` free.
+
+    Since S8.3 every render worker keeps its unit's stack on disk, 18 B per
+    city pixel, so a render that no longer runs out of memory can run out of
+    disk instead -- 31 workers on Barcelona are ~135 GB of scratch at once. The
+    check runs before the pool exists, like the memory one.
+    """
+    free = shutil.disk_usage(path).free
+    if needed_bytes <= free:
+        return
+    raise ScratchSpaceError(
+        f"the render needs about {needed_bytes / 2**30:.1f} GiB of scratch under {path} "
+        f"but only {free / 2**30:.1f} GiB is free{hint}"
+    )
 
 
 def workers_that_fit(per_worker_bytes: int) -> int | None:

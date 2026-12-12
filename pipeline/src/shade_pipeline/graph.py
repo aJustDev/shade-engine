@@ -54,7 +54,7 @@ from shade_core.routegraph import (
     load_route_graph,
 )
 from shade_core.solar import sun_position
-from shade_pipeline.budget import estimate_tiles_worker_bytes, warn_if_serial_is_tight
+from shade_pipeline.budget import estimate_state_raster_bytes, warn_if_serial_is_tight
 from shade_pipeline.grid import grid_shape, transform_from_bbox
 from shade_pipeline.progress import format_duration
 from shade_pipeline.shade_raster import (
@@ -462,12 +462,12 @@ def build_graph(
                 f"{n_nodes:,} nodes and {n_edges:,} edges left"
             )
 
-    # Same wall as the tile phase, and for the same reason: this loop calls
-    # compute_state_raster once per ladder instant, each one a whole-raster
-    # pass. It runs in this process and cannot be turned down, so all it can
-    # do is say so before spending the first hour.
+    # This loop calls compute_state_raster once per ladder instant in this
+    # process, and nothing here can be turned down: since S8.3 each pass is
+    # its 1 B per pixel result plus one strip, and all it can do is say so
+    # before spending the first hour if even that does not fit.
     warn_if_serial_is_tight(
-        estimate_tiles_worker_bytes(*grid_shape(metadata.bbox, metadata.resolution_m)), progress
+        estimate_state_raster_bytes(*grid_shape(metadata.bbox, metadata.resolution_m)), progress
     )
 
     instants = season_preset_instants(zone)

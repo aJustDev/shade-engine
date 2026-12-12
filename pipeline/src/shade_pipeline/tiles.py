@@ -75,8 +75,11 @@ from shade_core.solar import SunPosition, sun_position
 from shade_pipeline import strips
 from shade_pipeline.area import read_area, wgs84_geometry
 from shade_pipeline.budget import (
+    check_scratch_space,
     check_worker_budget,
     cpu_budget,
+    estimate_mask_distances_bytes,
+    estimate_stack_disk_bytes,
     estimate_tiles_worker_bytes,
     rss_snapshot,
     warn_if_serial_is_tight,
@@ -789,7 +792,7 @@ class RenderResult:
     sun: SunPosition | None = None
     peak_rss_b: int | None = None
     """The worker's high-water mark after this unit, so the parent can compare
-    what a worker really touched against :data:`budget.TILES_BYTES_PER_PIXEL`.
+    what a worker really touched against :func:`budget.estimate_tiles_worker_bytes`.
     None where there is no procfs, or for a reused unit nobody rendered."""
     urls: tuple[tuple[str, str], ...] = ()
     reused: bool = False
@@ -1424,14 +1427,25 @@ def build_tiles(
     rows, cols = grid_shape(metadata.bbox, metadata.resolution_m)
     per_worker = estimate_tiles_worker_bytes(rows, cols)
     if workers > 1:
-        # Before the pool exists, never after. Unlike the sweep this footprint
-        # is fixed by the city, so the only lever left is fewer workers.
+        # Before the pool exists, never after. Since S8.3 this footprint is
+        # one strip and not the city, but the lever is still fewer workers.
         check_worker_budget(workers, per_worker)
     else:
-        # ...and when there is no lever left, say so anyway. A metropolitan
-        # bbox at 1 m/px puts tens of GiB in one instant, and without this the
-        # serial path walks into the OOM killer in silence.
+        # ...and when there is no lever left, say so anyway, so the serial
+        # path never walks into the OOM killer in silence.
         warn_if_serial_is_tight(per_worker, progress)
+    if pending:
+        # The render's one global computation, the two signed distances, runs
+        # in this process before any worker exists; since S8.3 it, and not a
+        # worker, is the peak of a render. And every worker now keeps its
+        # unit's stack on disk, so the scratch has to hold one per worker
+        # plus the distances.
+        warn_if_serial_is_tight(estimate_mask_distances_bytes(rows, cols), progress)
+        check_scratch_space(
+            Path(artifact_dir).parent,
+            8 * rows * cols + min(workers, len(pending)) * estimate_stack_disk_bytes(rows, cols),
+            hint="; free some, or use fewer --workers",
+        )
 
     build_start = time.monotonic()
     total_written = 0
@@ -1643,7 +1657,7 @@ def build_tiles(
         f"{total_skipped} skipped" + (f", {len(reused)} units reused" if reused else "") + ")"
     )
     if peak_rss_b:
-        # The self-check that keeps TILES_BYTES_PER_PIXEL honest: what a worker
+        # The self-check that keeps TILES_STRIP_BYTES_PER_PIXEL honest: what a worker
         # really touched, beside what the budget assumed for it. A peak above
         # the model is the number to put in budget.py next; a peak far below it
         # is workers left on the table.

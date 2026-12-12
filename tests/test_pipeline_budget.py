@@ -8,18 +8,20 @@ from shade_pipeline import budget
 from shade_pipeline.budget import (
     HEADROOM,
     MemoryBudgetError,
+    ScratchSpaceError,
+    check_scratch_space,
     check_worker_budget,
     cpu_budget,
+    estimate_mask_distances_bytes,
+    estimate_state_raster_bytes,
     estimate_sweep_worker_bytes,
     estimate_tiles_worker_bytes,
     rss_snapshot,
 )
 
 GIB = 2**30
-# The configuration each estimate was calibrated against: a real Cordoba sweep
-# tile, and Cordoba's raster for the tile phase.
+# The configuration the sweep estimate was calibrated against: a real sweep tile.
 REAL_TILE = (64, 512, 500)
-CORDOBA_SHAPE = (7000, 8000)
 
 
 def test_sweep_estimate_covers_the_measured_worker() -> None:
@@ -47,16 +49,52 @@ def test_sweep_estimate_scales_with_the_knobs() -> None:
 
 
 def test_tiles_estimate_covers_the_measured_instant() -> None:
-    """One Montilla render worker peaked at 1,663 MiB; the model must sit above it.
+    """One Montilla render worker peaked at 637 MiB by strips; the model sits above.
 
     And not far above: this is the number that decides how many tile workers
-    fit, and the phase is bound by memory, not by cores. Measured on
-    2026-09-04 from ``/proc/<pid>/status`` (VmHWM) of twelve live workers over
-    4253 x 6414 px; the old reference, 1,481 MiB for a Cordoba instant, was a
-    derivation and sat a third under what a worker really touches.
+    fit. Measured on 2026-12-12 with ``bench/s8_render_peaks.py`` (VmHWM, one
+    instant, the default 1,536-row strip over 4253 x 6414 px).
     """
     estimate = estimate_tiles_worker_bytes(6414, 4253)
-    assert 1663 * 2**20 < estimate < 1.25 * 1663 * 2**20
+    assert 637 * 2**20 < estimate < 1.25 * 637 * 2**20
+
+
+def test_tiles_estimate_covers_every_measured_strip_height() -> None:
+    """The line holds over the whole sweep of strip heights on Montilla."""
+    measured_mib = {512: 535, 1024: 553, 1536: 637, 3072: 941, 6414: 1190}
+    for rows, peak_mib in measured_mib.items():
+        modelled = budget.TILES_STRIP_BYTES_PER_PIXEL * rows * 4253 + budget.TILES_BASE_BYTES
+        assert modelled > peak_mib * 2**20
+
+
+def test_tiles_estimate_follows_the_strip_not_the_city() -> None:
+    """Since S8.3 a taller city costs a worker nothing more; a wider one does."""
+    assert estimate_tiles_worker_bytes(16444, 14508) == estimate_tiles_worker_bytes(100_000, 14508)
+    assert estimate_tiles_worker_bytes(512, 30_000) > estimate_tiles_worker_bytes(512, 14508)
+    # Barcelona, the city that set the ceiling: well under a gigabyte a worker.
+    assert estimate_tiles_worker_bytes(16444, 14508) < 1 * GIB
+
+
+def test_the_parent_and_the_graph_estimates_cover_what_was_measured() -> None:
+    """The distances pass and one state raster, against montilla-test, Lucena, Montilla."""
+    shapes = {"montilla-test": (860, 1489), "lucena": (2324, 3978), "montilla": (6414, 4253)}
+    distances_mib = {"montilla-test": 275, "lucena": 626, "montilla": 776}
+    state_mib = {"montilla-test": 248, "lucena": 419, "montilla": 426}
+    for city, shape in shapes.items():
+        assert estimate_mask_distances_bytes(*shape) > distances_mib[city] * 2**20
+        assert estimate_state_raster_bytes(*shape) > state_mib[city] * 2**20
+
+
+def test_scratch_space_refuses_what_does_not_fit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class Usage:
+        free = 10 * GIB
+
+    monkeypatch.setattr("shade_pipeline.budget.shutil.disk_usage", lambda path: Usage())
+    check_scratch_space(tmp_path, 9 * GIB)  # must not raise
+    with pytest.raises(ScratchSpaceError, match=r"12\.0 GiB of scratch"):
+        check_scratch_space(tmp_path, 12 * GIB, hint="; use fewer --workers")
 
 
 def test_rss_snapshot_reads_the_three_numbers_that_matter() -> None:
@@ -66,13 +104,6 @@ def test_rss_snapshot_reads_the_three_numbers_that_matter() -> None:
         pytest.skip("no procfs")
     assert set(snapshot) == {"peak", "anon", "file"}
     assert snapshot["peak"] >= snapshot["anon"] > 0
-
-
-def test_tiles_estimate_scales_with_the_city() -> None:
-    """Fixed by the raster, not by a knob: the only lever left is fewer workers."""
-    small = estimate_tiles_worker_bytes(1000, 1000)
-    assert small < estimate_tiles_worker_bytes(*CORDOBA_SHAPE)
-    assert small > budget.TILES_BASE_BYTES  # the base is always there
 
 
 def test_budget_accepts_what_fits(monkeypatch: pytest.MonkeyPatch) -> None:
