@@ -209,6 +209,18 @@ Before S8.3 the model was 51 B per pixel of the *bbox*, measured on twelve
 Montilla workers on 2026-09-04: 1.6 GiB a worker there, and 11.7 GiB in
 Barcelona, which is what capped the phase at a few workers per machine.
 """
+TILES_CITY_BYTES_PER_PIXEL: Final = 2
+"""What the write phase still adds per pixel of the city's bbox.
+
+The strip line above was calibrated on Montilla and predicted 743 MiB for a
+Barcelona worker; Barcelona measured **1,098 MiB** (2026-12-12, one instant,
+default 512-row strip). Its fields phase sat where the line said (622 MiB of
+anonymous memory at 7.4 Mpx), but the write phase grew with the city: 490 MiB
+of anonymous memory on Montilla, 1,003 on Barcelona. The PMTiles writer's tile
+index accounts for ~150 MiB of that at most; the rest is not isolated. Two
+bytes per bbox pixel cover it (Barcelona 1,198 MiB modelled, 9% over) and add
+under 60 MiB to anything the size of Montilla.
+"""
 TILES_BASE_BYTES: Final = 460 * 1024 * 1024
 """What one render worker costs over its strip: interpreter, libraries, the
 64 MiB GDAL block cache (``shade_raster.GDAL_CACHE_MB``), the warp buffers
@@ -221,12 +233,17 @@ def estimate_tiles_worker_bytes(rows: int, cols: int) -> int:
     """Peak memory of one tile-render worker: one strip's fields plus the base.
 
     The strip is :func:`strips.strip_rows` rows of the city's full width, so
-    a taller city costs nothing more and a wider one costs more only past the
-    512-row floor (16,384 columns). The phase is now bound by cores and disk,
-    not by RAM; see :func:`estimate_stack_disk_bytes`.
+    the strip term grows with the width only past the 512-row floor (16,384
+    columns); what still grows with the whole city is the write phase's small
+    :data:`TILES_CITY_BYTES_PER_PIXEL`. The phase is now bound by cores and
+    disk, not by RAM; see :func:`estimate_stack_disk_bytes`.
     """
     strip_px = strips.strip_rows(rows, cols) * cols
-    return TILES_STRIP_BYTES_PER_PIXEL * strip_px + TILES_BASE_BYTES
+    return (
+        TILES_STRIP_BYTES_PER_PIXEL * strip_px
+        + TILES_CITY_BYTES_PER_PIXEL * rows * cols
+        + TILES_BASE_BYTES
+    )
 
 
 MASK_DISTANCES_BYTES_PER_PIXEL: Final = 16
@@ -237,7 +254,7 @@ The roof and crown signed distances need the whole raster
 mask and the result, ~14 B per pixel, plus :data:`MASK_DISTANCES_STRIP_BYTES_PER_PIXEL`
 of float64 temporaries per strip pixel. Measured 2026-12-12: 275, 626 and 776
 MiB on montilla-test, Lucena and Montilla. After S8.3 this is the peak of a
-whole render: ~4 GiB in Barcelona, against ~0.75 GiB per worker.
+whole render: 3.6 GiB measured in Barcelona, against 1.1 GiB per worker.
 """
 MASK_DISTANCES_STRIP_BYTES_PER_PIXEL: Final = 32
 MASK_DISTANCES_BASE_BYTES: Final = 256 * 1024 * 1024

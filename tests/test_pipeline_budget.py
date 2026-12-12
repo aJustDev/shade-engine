@@ -67,19 +67,29 @@ def test_tiles_estimate_covers_every_measured_strip_height() -> None:
         assert modelled > peak_mib * 2**20
 
 
-def test_tiles_estimate_follows_the_strip_not_the_city() -> None:
-    """Since S8.3 a taller city costs a worker nothing more; a wider one does."""
-    assert estimate_tiles_worker_bytes(16444, 14508) == estimate_tiles_worker_bytes(100_000, 14508)
+def test_tiles_estimate_follows_the_strip_more_than_the_city() -> None:
+    """Since S8.3 a taller city costs a worker little more; a wider one costs more."""
+    tall = estimate_tiles_worker_bytes(100_000, 14508) - estimate_tiles_worker_bytes(16444, 14508)
+    assert tall == budget.TILES_CITY_BYTES_PER_PIXEL * (100_000 - 16444) * 14508
     assert estimate_tiles_worker_bytes(512, 30_000) > estimate_tiles_worker_bytes(512, 14508)
-    # Barcelona, the city that set the ceiling: well under a gigabyte a worker.
-    assert estimate_tiles_worker_bytes(16444, 14508) < 1 * GIB
+
+
+def test_tiles_estimate_covers_the_measured_barcelona_worker() -> None:
+    """Barcelona, the city that set the ceiling: 1,098 MiB measured by strips.
+
+    Against 12.0 GiB before S8.3. The strip line alone said 743 MiB; the city
+    term is what covers the write phase that grew with it.
+    """
+    estimate = estimate_tiles_worker_bytes(16444, 14508)
+    assert 1098 * 2**20 < estimate < 1.25 * 1098 * 2**20
 
 
 def test_the_parent_and_the_graph_estimates_cover_what_was_measured() -> None:
-    """The distances pass and one state raster, against montilla-test, Lucena, Montilla."""
+    """The distances pass and one state raster, against the four cities measured."""
     shapes = {"montilla-test": (860, 1489), "lucena": (2324, 3978), "montilla": (6414, 4253)}
-    distances_mib = {"montilla-test": 275, "lucena": 626, "montilla": 776}
-    state_mib = {"montilla-test": 248, "lucena": 419, "montilla": 426}
+    shapes["barcelona"] = (16444, 14508)
+    distances_mib = {"montilla-test": 275, "lucena": 626, "montilla": 776, "barcelona": 3656}
+    state_mib = {"montilla-test": 248, "lucena": 419, "montilla": 426, "barcelona": 647}
     for city, shape in shapes.items():
         assert estimate_mask_distances_bytes(*shape) > distances_mib[city] * 2**20
         assert estimate_state_raster_bytes(*shape) > state_mib[city] * 2**20
