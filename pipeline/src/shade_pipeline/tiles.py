@@ -36,6 +36,7 @@ import io
 import itertools
 import json
 import math
+import tempfile
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -95,8 +96,10 @@ from shade_pipeline.shade_raster import (
     STATE_SHADE_VEGETATION,
     STATE_SUN,
     compose_state,
+    load_mask_distances,
     read_shade_fields,
     signed_distance,
+    write_mask_distances,
 )
 
 DEFAULT_MIN_ZOOM: Final = 12
@@ -701,6 +704,11 @@ class RenderJob:
     when: datetime | None = None
     sun: SunPosition | None = None
     static: str | None = None
+    distances_dir: Path | None = None
+    """Where :func:`write_mask_distances` left the roof and crown distances.
+
+    `build_tiles` fills it in, once per render; None makes the unit compute
+    them itself, the path every unit took before S8.1."""
 
     @property
     def label(self) -> str:
@@ -933,19 +941,19 @@ def _render_static(job: RenderJob) -> RenderResult:
     if job.static == "relief":
         return _render_relief(job, directory, start)
     if job.static == "canopy":
-        with rasterio.open(directory / CANOPY_FILENAME) as src:
-            mask = src.read()[0] != 0
+        distance = _mask_distance(job, CANOPY_FILENAME, lambda band: band != 0, crown=True)
         present, label, colors = (STATE_SHADE_VEGETATION, "tree canopy", CANOPY_COLORS)
     else:
-        with rasterio.open(directory / LANDCOVER_FILENAME) as src:
-            mask = src.read()[0] == Landcover.BUILDING
+        distance = _mask_distance(
+            job, LANDCOVER_FILENAME, lambda band: band == Landcover.BUILDING, crown=False
+        )
         present, label, colors = (STATE_SHADE_BUILDING, "buildings (lidar)", BUILDINGS_COLORS)
     (filename,) = job.filenames
     (summary,) = _write(
         job,
         [(filename, _mask_compose(present), label, colors)],
-        continuous=signed_distance(mask)[np.newaxis, ...],
-        categorical=_uncovered_band(directory, mask.shape)[np.newaxis, ...],
+        continuous=distance[np.newaxis, ...],
+        categorical=_uncovered_band(directory, distance.shape)[np.newaxis, ...],
     )
     return RenderResult(
         label=summary.filename,
@@ -953,6 +961,22 @@ def _render_static(job: RenderJob) -> RenderResult:
         elapsed_s=time.monotonic() - start,
         state_s=0.0,
     )
+
+
+def _mask_distance(
+    job: RenderJob,
+    filename: str,
+    mask_of: Callable[[npt.NDArray[np.uint8]], npt.NDArray[np.bool_]],
+    *,
+    crown: bool,
+) -> npt.NDArray[np.float32]:
+    """One of the two signed distances: read if the render left it, computed if not."""
+    if job.distances_dir is not None:
+        roof, canopy = load_mask_distances(job.distances_dir)
+        return canopy if crown else roof
+    with rasterio.open(Path(job.artifact_dir) / filename) as src:
+        mask = mask_of(src.read()[0])
+    return signed_distance(mask)
 
 
 def _render_relief(job: RenderJob, directory: Path, start: float) -> RenderResult:
@@ -969,15 +993,15 @@ def _render_relief(job: RenderJob, directory: Path, start: float) -> RenderResul
     is not one. See :mod:`shade_pipeline.relief`.
     """
     (filename,) = job.filenames
-    with rasterio.open(directory / LANDCOVER_FILENAME) as src:
-        mask = src.read()[0] == Landcover.BUILDING
     with rasterio.open(directory / DSM_FILENAME) as src:
         surface = src.read()[0]
         resolution_m = abs(src.transform.a)
     fields = np.stack(
         [
             hillshade(surface, resolution_m, smooth_sigma_px=RELIEF_SMOOTH_SIGMA_PX),
-            signed_distance(mask),
+            _mask_distance(
+                job, LANDCOVER_FILENAME, lambda band: band == Landcover.BUILDING, crown=False
+            ),
         ]
     ).astype(np.float32)
     del surface
@@ -985,7 +1009,7 @@ def _render_relief(job: RenderJob, directory: Path, start: float) -> RenderResul
         job,
         [(filename, _relief_compose(), "building relief", RELIEF_COLORS)],
         continuous=fields,
-        categorical=_uncovered_band(directory, mask.shape)[np.newaxis, ...],
+        categorical=_uncovered_band(directory, fields.shape[1:])[np.newaxis, ...],
         states=RELIEF_STATES,
     )
     return RenderResult(
@@ -1076,7 +1100,7 @@ def _render_instant(job: RenderJob) -> RenderResult:
     assert job.when is not None and job.sun is not None  # the parent validated both
     start = time.monotonic()
     directory = Path(job.artifact_dir)
-    fields = read_shade_fields(directory, job.sun)
+    fields = read_shade_fields(directory, job.sun, job.distances_dir)
     continuous = np.stack(
         [fields.margin, fields.margin_noveg, fields.roof_distance, fields.canopy_distance]
     )
@@ -1308,49 +1332,65 @@ def build_tiles(
     emit(events, "tiles", "started", units=len(pending), reused=len(reused), workers=workers)
 
     results: list[RenderResult] = list(reused)
-    producer: Generator[RenderResult] = (
-        (render_unit(job) for job in pending)
-        if workers == 1
-        else _render_parallel(pending, workers)
-    )
-    with closing(producer) as finished:
-        for done, result in enumerate(finished, start=1):
-            results.append(result)
-            total_written += result.written
-            total_skipped += result.skipped
-            total_bytes += result.size
-            for summary in result.files:
-                echo(
-                    f"[{done}/{len(pending)}] {summary.filename}: {summary.written} tiles written, "
-                    f"{summary.skipped} transparent skipped ({format_bytes(summary.size)})"
+    # The roof and crown distances do not depend on the sun, so they are
+    # computed here once instead of in each of the 83 instants and again in
+    # the static sets (S8.1). The directory sits beside v1/ and never inside
+    # it: publish sends v1/ and v1/tiles/ whole, and this is a working file,
+    # not an artifact. The parent pays one pair of distance transforms (~40 B
+    # per pixel, once, before any worker exists), under a single worker's peak.
+    with tempfile.TemporaryDirectory(dir=Path(artifact_dir).parent, prefix=".tiles-work-") as work:
+        if pending:
+            distances_start = time.monotonic()
+            write_mask_distances(artifact_dir, work)
+            echo(
+                "roof and crown distances computed once in "
+                f"{format_duration(time.monotonic() - distances_start)}"
+            )
+            pending = [replace(job, distances_dir=Path(work)) for job in pending]
+        producer: Generator[RenderResult] = (
+            (render_unit(job) for job in pending)
+            if workers == 1
+            else _render_parallel(pending, workers)
+        )
+        with closing(producer) as finished:
+            for done, result in enumerate(finished, start=1):
+                results.append(result)
+                total_written += result.written
+                total_skipped += result.skipped
+                total_bytes += result.size
+                for summary in result.files:
+                    echo(
+                        f"[{done}/{len(pending)}] {summary.filename}: "
+                        f"{summary.written} tiles written, "
+                        f"{summary.skipped} transparent skipped ({format_bytes(summary.size)})"
+                    )
+                # Reported on completion, not on start: with N units in flight
+                # there is no meaningful "current" one. The ETA is held back until
+                # the first full batch has landed, because until then the elapsed
+                # time covers units that have not finished.
+                if result.peak_rss_b is not None:
+                    peak_rss_b = max(peak_rss_b, result.peak_rss_b)
+                line = (
+                    f"[{done}/{len(pending)}] {result.label} done in "
+                    f"{format_duration(result.elapsed_s)} "
+                    f"(state raster in {format_duration(result.state_s)})"
                 )
-            # Reported on completion, not on start: with N units in flight
-            # there is no meaningful "current" one. The ETA is held back until
-            # the first full batch has landed, because until then the elapsed
-            # time covers units that have not finished.
-            if result.peak_rss_b is not None:
-                peak_rss_b = max(peak_rss_b, result.peak_rss_b)
-            line = (
-                f"[{done}/{len(pending)}] {result.label} done in "
-                f"{format_duration(result.elapsed_s)} "
-                f"(state raster in {format_duration(result.state_s)})"
-            )
-            eta_s = None
-            if done >= workers:
-                average = (time.monotonic() - build_start) / done
-                eta_s = average * (len(pending) - done)
-                line += f", eta {format_duration(eta_s)}"
-            echo(line)
-            emit(
-                events,
-                "tiles",
-                "unit",
-                label=result.label,
-                done=done,
-                total=len(pending),
-                elapsed_s=round(result.elapsed_s, 1),
-                eta_s=None if eta_s is None else round(eta_s, 1),
-            )
+                eta_s = None
+                if done >= workers:
+                    average = (time.monotonic() - build_start) / done
+                    eta_s = average * (len(pending) - done)
+                    line += f", eta {format_duration(eta_s)}"
+                echo(line)
+                emit(
+                    events,
+                    "tiles",
+                    "unit",
+                    label=result.label,
+                    done=done,
+                    total=len(pending),
+                    elapsed_s=round(result.elapsed_s, 1),
+                    eta_s=None if eta_s is None else round(eta_s, 1),
+                )
 
     # Phases on the structured channel, as `build` has: the console reads the
     # latest one, and until now the tail of this step -- vectors, manifest --

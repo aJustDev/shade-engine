@@ -93,6 +93,46 @@ def signed_distance(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.float32]:
     return distance
 
 
+ROOF_DISTANCE_FILENAME: Final = "roof_distance.npy"
+CANOPY_DISTANCE_FILENAME: Final = "canopy_distance.npy"
+
+
+def write_mask_distances(artifact_dir: str | Path, work_dir: str | Path) -> None:
+    """Both signed distances of the city, once, as ``.npy`` files in ``work_dir``.
+
+    Neither depends on the sun, and until S8.1 every instant recomputed both
+    (and the static sets again): 5% of an instant's time but 76% of its fields
+    peak on Montilla, two Euclidean transforms over the whole raster 83 times
+    over. Computed here once per render, one after the other so only one
+    transform's temporaries are ever alive, from exactly the masks
+    :func:`read_shade_fields` builds.
+
+    ``.npy`` rather than GeoTIFF: the round trip is exact with no GDAL in the
+    way, :func:`load_mask_distances` memmaps it so parallel workers share the
+    pages instead of each holding a copy, and a strip of rows is a slice. It is
+    a working file, not an artifact: the caller owns ``work_dir`` and keeps it
+    out of what gets published.
+    """
+    directory, work = Path(artifact_dir), Path(work_dir)
+    with rasterio.open(directory / LANDCOVER_FILENAME) as src:
+        roof = src.read()[0] == Landcover.BUILDING
+    np.save(work / ROOF_DISTANCE_FILENAME, signed_distance(roof))
+    del roof
+    with rasterio.open(directory / CANOPY_FILENAME) as src:
+        canopy = src.read()[0] != 0
+    np.save(work / CANOPY_DISTANCE_FILENAME, signed_distance(canopy))
+
+
+def load_mask_distances(
+    work_dir: str | Path,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    """(roof, canopy) signed distances written by :func:`write_mask_distances`, memmapped."""
+    work = Path(work_dir)
+    roof: npt.NDArray[np.float32] = np.load(work / ROOF_DISTANCE_FILENAME, mmap_mode="r")
+    canopy: npt.NDArray[np.float32] = np.load(work / CANOPY_DISTANCE_FILENAME, mmap_mode="r")
+    return roof, canopy
+
+
 @dataclass(frozen=True)
 class ShadeFields:
     """One instant's ingredients at the artifacts' own resolution.
@@ -154,13 +194,20 @@ def compose_state(
     return state
 
 
-def read_shade_fields(artifact_dir: str | Path, sun: SunPosition) -> ShadeFields:
+def read_shade_fields(
+    artifact_dir: str | Path, sun: SunPosition, distances_dir: str | Path | None = None
+) -> ShadeFields:
     """Every continuous field one instant needs, at the artifacts' resolution.
 
     Reads the same two flanking horizon bands as :func:`compute_state_raster`
     and interpolates them in azimuth identically; what it does *not* do is
     compare them against the sun. That comparison is the caller's, and doing
     it later is what buys the sub-pixel boundary.
+
+    ``distances_dir`` holds the two signed distances already computed by
+    :func:`write_mask_distances`, which is how the tile render calls this: they
+    do not depend on the sun. Without it they are computed here, the original
+    path, kept so the two can be compared and for one-off callers.
     """
     directory = Path(artifact_dir)
     if not sun.is_up:
@@ -215,18 +262,23 @@ def read_shade_fields(artifact_dir: str | Path, sun: SunPosition) -> ShadeFields
             f"{canopy_path} missing; artifacts predate the canopy mask -- "
             "run `shade-engine canopy <city>` to derive it"
         )
-    with rasterio.open(canopy_path) as src:
-        canopy = src.read()[0] != 0
-    with rasterio.open(directory / LANDCOVER_FILENAME) as src:
-        roof = src.read()[0] == Landcover.BUILDING
+    if distances_dir is not None:
+        roof_distance, canopy_distance = load_mask_distances(distances_dir)
+    else:
+        with rasterio.open(canopy_path) as src:
+            canopy = src.read()[0] != 0
+        with rasterio.open(directory / LANDCOVER_FILENAME) as src:
+            roof = src.read()[0] == Landcover.BUILDING
+        roof_distance, canopy_distance = signed_distance(roof), signed_distance(canopy)
+        del roof, canopy
 
     covered = load_coverage(directory)
     return ShadeFields(
         margin=margin,
         margin_noveg=margin_noveg,
         blocker=blocker,
-        roof_distance=signed_distance(roof),
-        canopy_distance=signed_distance(canopy),
+        roof_distance=roof_distance,
+        canopy_distance=canopy_distance,
         outside=None if covered is None else ~covered,
     )
 

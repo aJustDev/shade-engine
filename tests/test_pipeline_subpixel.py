@@ -31,6 +31,7 @@ from shade_pipeline.shade_raster import (
     compute_state_raster,
     read_shade_fields,
     signed_distance,
+    write_mask_distances,
 )
 from shade_pipeline.tiles import MANIFEST_FILENAME, bounds_wgs84, build_tiles
 
@@ -72,6 +73,18 @@ def test_fields_compose_to_the_same_state_at_one_metre(built_city: Path) -> None
         under_canopy=fields.canopy_distance > 0.0,
     )
     assert np.array_equal(composed, compute_state_raster(built_city, sun))
+
+
+def test_fields_read_the_same_distances_they_used_to_compute(
+    built_city: Path, tmp_path: Path
+) -> None:
+    """The render reads the roof and crown distances; they equal the computed ones."""
+    write_mask_distances(built_city, tmp_path)
+    computed = read_shade_fields(built_city, _sun())
+    read = read_shade_fields(built_city, _sun(), tmp_path)
+    np.testing.assert_array_equal(read.roof_distance, computed.roof_distance)
+    np.testing.assert_array_equal(read.canopy_distance, computed.canopy_distance)
+    np.testing.assert_array_equal(read.margin, computed.margin)
 
 
 def test_signed_distance_crosses_zero_on_the_pixel_boundary() -> None:

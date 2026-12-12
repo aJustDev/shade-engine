@@ -50,6 +50,7 @@ from shade_pipeline.shade_raster import (
     STATE_SHADE_VEGETATION,
     STATE_SUN,
     compute_state_raster,
+    write_mask_distances,
 )
 from shade_pipeline.tiles import (
     BASEMAP_FILENAME,
@@ -66,10 +67,13 @@ from shade_pipeline.tiles import (
     RELIEF_TILES_FILENAME,
     RELIEF_TONES,
     SHADE_COLORS,
+    STATIC_FILENAMES,
     TILES_DIRNAME,
+    RenderJob,
     bounds_wgs84,
     build_tiles,
     palette_bytes,
+    render_unit,
     season_preset_instants,
     transparent_states,
     write_instant_pmtiles,
@@ -745,6 +749,75 @@ def test_parallel_render_matches_serial(built_city: Path, tmp_path: Path, worker
 
     assert _pyramids(parallel_dir) == _pyramids(serial_dir)
     assert _stable_manifest(parallel_dir) == _stable_manifest(serial_dir)
+
+
+def _plant_canopy(target: Path) -> None:
+    """A 3x3 crown in canopy.tif, so the crown distance is not a constant."""
+    with rasterio.open(target / artifacts.CANOPY_FILENAME) as src:
+        canopy = src.read()[0]
+        canopy_transform = src.transform
+        canopy_crs = str(src.crs)
+    canopy[5:8, 5:8] = 1
+    write_cog(target / artifacts.CANOPY_FILENAME, canopy, canopy_transform, canopy_crs)
+
+
+def test_distances_computed_once_render_the_same_bytes(built_city: Path, tmp_path: Path) -> None:
+    """S8.1's contract: the distances read from the render's work files, byte for byte.
+
+    Every unit that uses them -- the instant and the three static sets -- is
+    rendered twice from the same job: once computing the roof and crown
+    distances itself, the path before S8.1, and once reading them from what
+    :func:`write_mask_distances` left. Not one byte of any archive may move.
+    """
+    target = tmp_path / "city"
+    shutil.copytree(built_city, target)
+    _plant_canopy(target)
+    work = tmp_path / "work"
+    work.mkdir()
+    write_mask_distances(target, work)
+    metadata = artifacts.load_metadata(target)
+    west, south, east, north = bounds_wgs84(metadata.crs, metadata.bbox)
+    sun = sun_position((south + north) / 2.0, (west + east) / 2.0, WINTER_NOON)
+    rendered = {}
+    for name, distances_dir in (("computed", None), ("read", work)):
+        tiles_dir = tmp_path / name
+        tiles_dir.mkdir()
+        common = {
+            "artifact_dir": target,
+            "tiles_dir": tiles_dir,
+            "transform": transform_from_bbox(metadata.bbox, metadata.resolution_m),
+            "crs": metadata.crs,
+            "bounds": (west, south, east, north),
+            "min_zoom": 14,
+            "max_zoom": 18,
+            "city_name": CUBE_CITY.name,
+            "attribution": tuple(metadata.attribution),
+            "distances_dir": distances_dir,
+        }
+        render_unit(RenderJob(**common, when=WINTER_NOON, sun=sun))
+        for static in STATIC_FILENAMES:
+            render_unit(RenderJob(**common, static=static))
+        rendered[name] = _pyramids(tiles_dir)
+
+    assert len(rendered["read"]) == 2 + len(STATIC_FILENAMES)
+    assert rendered["read"] == rendered["computed"]
+
+
+def test_the_distances_work_dir_never_lands_in_the_artifacts(
+    built_city: Path, tmp_path: Path
+) -> None:
+    """The work files live beside v1/, not in it, and are gone when the render ends.
+
+    Publish sends the artifact directory and its tiles/ whole; a work file
+    left anywhere inside either would ship to the server with the city.
+    """
+    target = tmp_path / "city"
+    shutil.copytree(built_city, target)
+    before = {path.name for path in target.iterdir()}
+    build_tiles(CUBE_CITY, target, [WINTER_NOON], min_zoom=14, max_zoom=15)
+    assert {path.name for path in target.iterdir()} - before == {TILES_DIRNAME}
+    assert not list(tmp_path.glob(".tiles-work-*"))
+    assert not list((target / TILES_DIRNAME).glob("*.npy"))
 
 
 def test_manifest_stays_chronological(built_city: Path, tmp_path: Path) -> None:
