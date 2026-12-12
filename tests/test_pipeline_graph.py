@@ -41,7 +41,7 @@ from shade_pipeline.shade_raster import (
     STATE_SHADE_BUILDING,
     STATE_SHADE_VEGETATION,
 )
-from shade_pipeline.tiles import season_preset_instants
+from shade_pipeline.tiles import city_ladder, city_ladder_instants, season_preset_instants
 
 CRS = "EPSG:25830"
 TZ = ZoneInfo("Europe/Madrid")
@@ -188,6 +188,17 @@ def test_edge_state_fractions_count_both_as_vegetation() -> None:
 def test_graph_ladder_columns_match_season_preset() -> None:
     ladder = graph_ladder()
     instants = season_preset_instants(TZ)
+    columns = [(rung.date, column.time, column.col) for rung in ladder for column in rung.columns]
+    assert [col for _, _, col in columns] == list(range(len(instants)))
+    for (day, hhmm, _col), when in zip(columns, instants, strict=True):
+        assert when.date().isoformat() == day
+        assert when.strftime("%H:%M") == hhmm
+
+
+def test_a_city_graph_has_one_column_per_instant_of_its_own_ladder() -> None:
+    """The graph built for a city records the columns of that city's ladder."""
+    ladder = graph_ladder(city_ladder(CUBE_CITY))
+    instants = city_ladder_instants(CUBE_CITY)
     columns = [(rung.date, column.time, column.col) for rung in ladder for column in rung.columns]
     assert [col for _, _, col in columns] == list(range(len(instants)))
     for (day, hhmm, _col), when in zip(columns, instants, strict=True):

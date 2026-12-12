@@ -27,7 +27,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from shade_core.artifacts import METADATA_FILENAME
 from shade_core.config import CityConfig, load_city
@@ -47,7 +46,7 @@ from shade_pipeline.tiles import (
     DEFAULT_MAX_ZOOM,
     DEFAULT_MIN_ZOOM,
     build_tiles,
-    season_preset_instants,
+    city_ladder_instants,
 )
 from shade_pipeline.trees import WfsTreeSource
 
@@ -459,7 +458,7 @@ def _run_step(
         _require_artifacts(artifact_dir, "tiles")
         instants = options.instants
         if instants is None:
-            instants = season_preset_instants(ZoneInfo(config.timezone))
+            instants = city_ladder_instants(config)
         params = {
             "workers": options.tile_pool,
             "min_zoom": options.min_zoom,

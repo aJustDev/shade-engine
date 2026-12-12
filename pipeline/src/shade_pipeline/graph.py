@@ -25,12 +25,11 @@ inject a synthetic graph and exercise everything below the download.
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
-from zoneinfo import ZoneInfo
 
 import networkx as nx
 import numpy as np
@@ -67,8 +66,9 @@ from shade_pipeline.shade_raster import (
 from shade_pipeline.tiles import (
     LADDER_PRESET_2026,
     bounds_wgs84,
+    city_ladder,
+    city_ladder_instants,
     declination_ladder,
-    season_preset_instants,
 )
 
 DEFAULT_SPACING_M = 5.0
@@ -334,15 +334,20 @@ def edge_state_fractions(
     return sunny / counts, shaded_by_trees / counts
 
 
-def graph_ladder() -> list[GraphRung]:
+def graph_ladder(
+    hours: Sequence[tuple[str, int, int]] = LADDER_PRESET_2026,
+) -> list[GraphRung]:
     """The tiles ladder annotated with each rung's fraction column indices.
 
-    Columns follow ``season_preset_instants`` order exactly: consecutive
-    hours within each rung, rungs in ``LADDER_PRESET_2026`` order.
+    Columns follow the instants' order exactly: consecutive hours within each
+    rung, rungs in ladder order. ``hours`` are the (date, first, last) of each
+    rung; a city's graph is built with :func:`tiles.city_ladder`, and the
+    fixed preset stays the default for fixtures. The API reads the columns from
+    the artifact's own ladder, so cities with different hours coexist.
     """
     rungs: list[GraphRung] = []
     col = 0
-    for entry, (_day, first, last) in zip(declination_ladder(), LADDER_PRESET_2026, strict=True):
+    for entry, (_day, first, last) in zip(declination_ladder(), hours, strict=True):
         columns = [
             RungColumn(time=f"{hour:02d}:00", col=col + offset)
             for offset, hour in enumerate(range(first, last + 1))
@@ -424,7 +429,6 @@ def build_graph(
     echo = progress if progress is not None else lambda _message: None
     start = time.monotonic()
     metadata = load_metadata(artifact_dir)
-    zone = ZoneInfo(config.timezone)
     bounds = bounds_wgs84(metadata.crs, metadata.bbox)
 
     echo("fetching OSM walk network")
@@ -470,7 +474,8 @@ def build_graph(
         estimate_state_raster_bytes(*grid_shape(metadata.bbox, metadata.resolution_m)), progress
     )
 
-    instants = season_preset_instants(zone)
+    hours = city_ladder(config)
+    instants = city_ladder_instants(config)
     center_lon = (bounds[0] + bounds[2]) / 2.0
     center_lat = (bounds[1] + bounds[3]) / 2.0
     fractions = np.empty((n_edges, len(instants)), dtype=np.uint8)
@@ -495,7 +500,7 @@ def build_graph(
         edges=n_edges,
         samples=len(sample_x),
         built_at=datetime.now(UTC),
-        ladder=graph_ladder(),
+        ladder=graph_ladder(hours),
         attribution=[OSM_ATTRIBUTION],
     )
     directory = write_route_graph(artifact_dir, arrays, fractions, veg_fractions, meta)

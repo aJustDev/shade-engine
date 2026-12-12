@@ -96,7 +96,7 @@ from shade_pipeline.tiles import (
     DEFAULT_MIN_ZOOM,
     TILES_DIRNAME,
     build_tiles,
-    season_preset_instants,
+    city_ladder_instants,
 )
 from shade_pipeline.trees import WfsTreeSource
 from shade_pipeline.verify import VerificationError, format_report, verify_artifacts
@@ -1117,7 +1117,7 @@ def tiles(
                 parsed.replace(tzinfo=zone) if parsed.tzinfo is None else parsed.astimezone(zone)
             )
     else:
-        instants = season_preset_instants(zone)
+        instants = city_ladder_instants(config)
     try:
         out_dir = build_tiles(
             config,

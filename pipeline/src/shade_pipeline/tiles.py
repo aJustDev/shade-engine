@@ -46,6 +46,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import BinaryIO, Final
+from zoneinfo import ZoneInfo
 
 import mercantile
 import numpy as np
@@ -328,6 +329,10 @@ _INDEX_OF_STATE: Final = palette_index()
 def season_preset_instants(tz: tzinfo) -> list[datetime]:
     """The 2026 declination-ladder preset as aware datetimes in the city's zone.
 
+    The fixed ladder of 83 instants, drawn for the Andalusian cities. Renders
+    and graphs use :func:`city_ladder_instants` since 2026-12-12; this stays
+    because the bench reproduces published figures over exactly these.
+
     DST trap: the preset straddles the March/October changes (Spain runs
     UTC+1 in March/December, UTC+2 in June/September). ``ZoneInfo`` resolves
     each date's offset; never bake a fixed offset into a list of instants
@@ -336,6 +341,52 @@ def season_preset_instants(tz: tzinfo) -> list[datetime]:
     return [
         datetime.fromisoformat(f"{day}T{hour:02d}:00").replace(tzinfo=tz)
         for day, first, last in LADDER_PRESET_2026
+        for hour in range(first, last + 1)
+    ]
+
+
+def city_ladder(config: CityConfig) -> list[tuple[str, int, int]]:
+    """The ladder's seven dates with **this city's** daylight hours, (date, first, last).
+
+    ``LADDER_PRESET_2026`` fixed the hours once, in civil time, for the
+    Andalusian cities it was drawn for. Civil time is the same across a time
+    zone and the sun is not: Barcelona sits 7 degrees east of Cordoba on the
+    same clock, so its sun sets ~28 minutes earlier, and on 4 May at 21:00 it is
+    2.2 degrees below the horizon -- a night instant that the render and the
+    graph rightly refuse. Fixed hours also left out hours with sun in every
+    city (07:00 on 21 June, 18:00 on 21 December in Cordoba).
+
+    So the hours of each rung are the whole local hours at which the sun is up
+    over the centre of the city's bbox -- the same single sun ``build_tiles``
+    renders and validates with -- and every city gets its own count (86 in
+    Barcelona and in the Andalusian cities alike, with different hours). The
+    dates, and so the declination mapping in :func:`declination_ladder`, stay
+    the same for everyone. Everything downstream reads the hours a city really
+    has: the manifest lists its instants, and the route graph records its
+    columns in its own ladder (``shade-docs: decisions/ADR-033``).
+    """
+    west, south, east, north = bounds_wgs84(config.crs, config.bbox)
+    lat, lon = (south + north) / 2.0, (west + east) / 2.0
+    zone = ZoneInfo(config.timezone)
+    rungs = []
+    for day, _first, _last in LADDER_PRESET_2026:
+        lit = [
+            hour
+            for hour in range(24)
+            if sun_position(
+                lat, lon, datetime.fromisoformat(f"{day}T{hour:02d}:00").replace(tzinfo=zone)
+            ).is_up
+        ]
+        rungs.append((day, lit[0], lit[-1]))
+    return rungs
+
+
+def city_ladder_instants(config: CityConfig) -> list[datetime]:
+    """:func:`city_ladder` as aware instants in the city's zone, rung by rung, hour by hour."""
+    zone = ZoneInfo(config.timezone)
+    return [
+        datetime.fromisoformat(f"{day}T{hour:02d}:00").replace(tzinfo=zone)
+        for day, first, last in city_ladder(config)
         for hour in range(first, last + 1)
     ]
 

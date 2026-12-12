@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 import synthetic
 from conftest import CUBE_CITY
 from shade_core import artifacts
+from shade_core.config import load_city
 from shade_core.shade import (
     OPAQUE_CANOPY_CAVEAT,
     Landcover,
@@ -64,6 +65,7 @@ from shade_pipeline.tiles import (
     BUILDINGS_TILES_FILENAME,
     CANOPY_COLORS,
     CANOPY_TILES_FILENAME,
+    LADDER_PRESET_2026,
     MANIFEST_FILENAME,
     OUTLINES_FILENAME,
     PALETTE_STATES,
@@ -82,6 +84,8 @@ from shade_pipeline.tiles import (
     _static_plan,
     bounds_wgs84,
     build_tiles,
+    city_ladder,
+    city_ladder_instants,
     palette_bytes,
     render_unit,
     season_preset_instants,
@@ -724,6 +728,37 @@ def test_declination_ladder_preset() -> None:
     assert [when.hour for when in june] == list(range(8, 22))
     december = [when for when in instants if when.month == 12]
     assert [when.hour for when in december] == list(range(9, 18))
+
+
+def test_each_city_gets_the_daylight_hours_of_its_own_sun() -> None:
+    """Same seven dates for every city; the hours of each rung follow its sun.
+
+    Barcelona, 7 degrees east of Cordoba on the same clock, lost 4 May at
+    21:00 (the sun 2.2 degrees under the horizon) and gains the morning hours
+    the fixed preset never had; the Andalusian cities keep every preset hour
+    and gain the three with sun it left out.
+    """
+    cities = Path(__file__).resolve().parents[1] / "cities"
+    barcelona = load_city(cities / "barcelona.yaml")
+    montilla = load_city(cities / "montilla.yaml")
+    preset_dates = [day for day, _first, _last in LADDER_PRESET_2026]
+    for config in (barcelona, montilla):
+        rungs = city_ladder(config)
+        assert [day for day, _first, _last in rungs] == preset_dates
+        instants = city_ladder_instants(config)
+        assert len(instants) == sum(last - first + 1 for _day, first, last in rungs)
+        west, south, east, north = bounds_wgs84(config.crs, config.bbox)
+        for when in instants:
+            assert sun_position((south + north) / 2, (west + east) / 2, when).is_up
+    assert dict((day, (first, last)) for day, first, last in city_ladder(barcelona))[
+        "2026-05-04"
+    ] == (7, 20)
+    assert len(city_ladder_instants(barcelona)) == 86
+    montilla_hours = {day: (first, last) for day, first, last in city_ladder(montilla)}
+    assert montilla_hours["2026-06-21"] == (7, 21)
+    assert montilla_hours["2026-12-21"] == (9, 18)
+    preset = {when for when in season_preset_instants(ZoneInfo(montilla.timezone))}
+    assert preset <= set(city_ladder_instants(montilla))  # nothing Montilla had is lost
 
 
 def _pyramids(tiles_dir: Path) -> dict[str, bytes]:
