@@ -13,8 +13,12 @@ Units:
   submits (same transform, bounds, sun at the bbox center).
 - ``canopy``, ``buildings``, ``relief``: the three static sets.
 - ``state``: `compute_state_raster`, one of the graph's 83 passes.
-- ``distances``: only the two signed distances `read_shade_fields` computes
-  every instant (roof and crown); the share S8.1 would remove.
+- ``distances``: the two signed distances (roof and crown). Until S8.1 every
+  instant computed them; since, `build_tiles` computes them once per render
+  with `write_mask_distances`, and so does this unit, leaving the files in
+  ``data/bench/s8/<city>/work`` for the others to read, as the render's
+  workers do. It runs first; a single render unit asked for by name runs it
+  first if its files are missing.
 
 A sampler thread reads ``/proc/self/status`` every 20 ms. For ``instant`` the
 render reports ``state_s`` (when its fields were ready), which splits the run
@@ -39,17 +43,19 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import rasterio
-
-from shade_core.artifacts import CANOPY_FILENAME, LANDCOVER_FILENAME, load_metadata
+from shade_core.artifacts import load_metadata
 from shade_core.config import load_city
-from shade_core.shade import Landcover
 from shade_core.solar import sun_position
 from shade_pipeline.grid import grid_shape, transform_from_bbox
-from shade_pipeline.shade_raster import compute_state_raster, signed_distance
+from shade_pipeline.shade_raster import (
+    ROOF_DISTANCE_FILENAME,
+    compute_state_raster,
+    write_mask_distances,
+)
 from shade_pipeline.tiles import RenderJob, bounds_wgs84, render_unit
 
-UNITS = ("instant", "canopy", "buildings", "relief", "state", "distances")
+UNITS = ("distances", "instant", "canopy", "buildings", "relief", "state")
+RENDER_UNITS = ("instant", "canopy", "buildings", "relief")
 INSTANT = "2026-12-21T10:00"  # local; low winter sun, the most tiles written
 OUT = Path("data/bench/s8")
 RESULTS = OUT / "render-peaks.jsonl"
@@ -101,6 +107,8 @@ def run_unit(city: str, unit: str) -> dict[str, object]:
     sun = sun_position((south + north) / 2.0, (west + east) / 2.0, when)
     tiles_dir = OUT / city / "tiles"
     tiles_dir.mkdir(parents=True, exist_ok=True)
+    work = OUT / city / "work"
+    work.mkdir(parents=True, exist_ok=True)
     job = RenderJob(
         artifact_dir=artifact_dir,
         tiles_dir=tiles_dir,
@@ -114,6 +122,7 @@ def run_unit(city: str, unit: str) -> dict[str, object]:
         when=when if unit == "instant" else None,
         sun=sun if unit == "instant" else None,
         static=unit if unit in ("canopy", "buildings", "relief") else None,
+        distances_dir=work,
     )
 
     base = status()
@@ -122,20 +131,13 @@ def run_unit(city: str, unit: str) -> dict[str, object]:
     sampler.take()
     sampler.start()
     state_s = None
-    if unit in ("instant", "canopy", "buildings", "relief"):
+    if unit in RENDER_UNITS:
         result = render_unit(job)
         state_s = result.state_s if unit == "instant" else None
     elif unit == "state":
         compute_state_raster(artifact_dir, sun)
-    else:  # distances
-        with rasterio.open(artifact_dir / LANDCOVER_FILENAME) as src:
-            roof = src.read()[0] == Landcover.BUILDING
-        with rasterio.open(artifact_dir / CANOPY_FILENAME) as src:
-            canopy = src.read()[0] != 0
-        loaded_s = time.monotonic() - start
-        signed_distance(roof)
-        signed_distance(canopy)
-        state_s = loaded_s  # here: "masks read", so the rest is the two transforms
+    else:  # distances: what build_tiles pays once per render
+        write_mask_distances(artifact_dir, work)
     elapsed = time.monotonic() - start
     sampler.stop.set()
     sampler.join()
@@ -166,7 +168,10 @@ def run_unit(city: str, unit: str) -> dict[str, object]:
 def main() -> None:
     city = sys.argv[1]
     if len(sys.argv) > 2:
-        record = run_unit(city, sys.argv[2])
+        unit = sys.argv[2]
+        if unit in RENDER_UNITS and not (OUT / city / "work" / ROOF_DISTANCE_FILENAME).exists():
+            subprocess.run([sys.executable, __file__, city, "distances"], check=True)
+        record = run_unit(city, unit)
         OUT.mkdir(parents=True, exist_ok=True)
         with RESULTS.open("a") as sink:
             sink.write(json.dumps(record) + "\n")
