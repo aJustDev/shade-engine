@@ -1,7 +1,7 @@
 """S8.0: what one render unit really costs, in memory and time, per city.
 
 The tile model prices a worker at 51 B per pixel of the bbox plus 360 MiB
-(`budget.TILES_BYTES_PER_PIXEL`, `TILES_BASE_BYTES`), and the route graph runs
+(`budget.TILES_BYTES_PER_PIXEL`, `TILES_BASE_BYTES`, as it was before S8.3), and the route graph runs
 `compute_state_raster` 83 times in one process with the same shape. S8 is about
 cutting both into row strips, and before touching any of it this measures
 **where** the peak sits and **how** it scales: three cities of different size,
@@ -29,6 +29,11 @@ Usage, from the repo root::
 
     uv run python bench/s8_render_peaks.py montilla-test          # every unit
     uv run python bench/s8_render_peaks.py montilla instant       # just one
+    uv run python bench/s8_render_peaks.py montilla instant 1536  # strip height
+
+Since S8.3 the render units go by strips (``strips.strip_rows`` by default);
+the optional third argument forces a height, which is how the per-strip
+memory model in ``budget`` was calibrated.
 
 Each unit appends one JSON line to ``data/bench/s8/render-peaks.jsonl``.
 Tiles go to ``data/bench/s8/<city>/tiles``, never to the artifacts' own.
@@ -46,6 +51,7 @@ from zoneinfo import ZoneInfo
 from shade_core.artifacts import load_metadata
 from shade_core.config import load_city
 from shade_core.solar import sun_position
+from shade_pipeline import strips
 from shade_pipeline.grid import grid_shape, transform_from_bbox
 from shade_pipeline.shade_raster import (
     ROOF_DISTANCE_FILENAME,
@@ -97,7 +103,7 @@ def peaks(samples: list[tuple[float, int, int]], t0: float, t1: float) -> dict[s
     return {"rss": max(s[1] for s in window), "anon": max(s[2] for s in window)}
 
 
-def run_unit(city: str, unit: str) -> dict[str, object]:
+def run_unit(city: str, unit: str, strip_rows: int | None = None) -> dict[str, object]:
     config = load_city(Path("cities") / f"{city}.yaml")
     artifact_dir = Path("data/cities") / config.id / "v1"
     metadata = load_metadata(artifact_dir)
@@ -123,6 +129,7 @@ def run_unit(city: str, unit: str) -> dict[str, object]:
         sun=sun if unit == "instant" else None,
         static=unit if unit in ("canopy", "buildings", "relief") else None,
         work_dir=work,
+        strip_rows=strip_rows,
     )
 
     base = status()
@@ -135,7 +142,7 @@ def run_unit(city: str, unit: str) -> dict[str, object]:
         result = render_unit(job)
         state_s = result.state_s if unit == "instant" else None
     elif unit == "state":
-        compute_state_raster(artifact_dir, sun)
+        compute_state_raster(artifact_dir, sun, strip_rows=strip_rows)
     else:  # distances: what build_tiles pays once per render
         write_mask_distances(artifact_dir, work)
     elapsed = time.monotonic() - start
@@ -151,6 +158,7 @@ def run_unit(city: str, unit: str) -> dict[str, object]:
         "rows": rows,
         "cols": cols,
         "mpx": round(rows * cols / 1e6, 3),
+        "strip_rows": strip_rows or strips.strip_rows(rows, cols),
         "elapsed_s": round(elapsed, 2),
         "base_hwm_b": base["VmHWM"],
         "base_anon_b": base["RssAnon"],
@@ -171,7 +179,7 @@ def main() -> None:
         unit = sys.argv[2]
         if unit in RENDER_UNITS and not (OUT / city / "work" / ROOF_DISTANCE_FILENAME).exists():
             subprocess.run([sys.executable, __file__, city, "distances"], check=True)
-        record = run_unit(city, unit)
+        record = run_unit(city, unit, int(sys.argv[3]) if len(sys.argv) > 3 else None)
         OUT.mkdir(parents=True, exist_ok=True)
         with RESULTS.open("a") as sink:
             sink.write(json.dumps(record) + "\n")
