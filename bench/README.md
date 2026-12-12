@@ -131,7 +131,10 @@ to sample in the small city is priced by Montilla's ratio and said so, never
 skipped), `s8_coast_fill.py` (the coastal DTM fill of ADR-031 alone, on
 Barcelona's padded shape). `s8_stack_disk.py` (S8.2: the instant's stack from a
 `MemoryFile` or from a tiled GTiff on disk, alternated, with the PMTiles hashed
-so both variants are known to render the same). Their inputs are
+so both variants are known to render the same). `s8_scaling_probe.py` (S8.4: the real Barcelona
+render in batches of 8, 16 and 31 workers on different instants, resumable by
+the final render, each watched by `s8_watch_rss.py` and `s8_watch_system.py`,
+which samples I/O pressure, disk throughput, page cache and scratch). Their inputs are
 the cities' own artifacts plus three isolated rebuilds:
 
     .venv/bin/shade-engine run <city> --only build --lidar-dir data/lidar/<cache> \
