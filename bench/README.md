@@ -129,7 +129,9 @@ pixel through montilla-test and Montilla, Lucena as the residual, and the
 Barcelona prediction beside its real figures once they exist; a phase too short
 to sample in the small city is priced by Montilla's ratio and said so, never
 skipped), `s8_coast_fill.py` (the coastal DTM fill of ADR-031 alone, on
-Barcelona's padded shape). Their inputs are
+Barcelona's padded shape). `s8_stack_disk.py` (S8.2: the instant's stack from a
+`MemoryFile` or from a tiled GTiff on disk, alternated, with the PMTiles hashed
+so both variants are known to render the same). Their inputs are
 the cities' own artifacts plus three isolated rebuilds:
 
     .venv/bin/shade-engine run <city> --only build --lidar-dir data/lidar/<cache> \
