@@ -95,6 +95,7 @@ from shade_pipeline.shade_raster import (
     STATE_SHADE_OTHER,
     STATE_SHADE_VEGETATION,
     STATE_SUN,
+    block_cache_env,
     compose_state,
     load_mask_distances,
     read_shade_fields,
@@ -114,31 +115,6 @@ a staircase. Two levels cost about 4x the pyramid on disk -- measured, not
 16x, because the added tiles are mostly flat and compress to nothing.
 """
 TILE_SIZE: Final = 256
-GDAL_CACHE_MB: Final = 64
-"""Block cache one render worker is allowed, in MiB (GDAL's default is 5% of RAM).
-
-Pinned so the phase's memory is a number instead of a fraction of whatever
-machine is running -- which is what lets :mod:`shade_pipeline.budget` price a
-worker at all. See :func:`block_cache_env` for how it reaches GDAL.
-
-**Until 2026-12-12 every render ran with a 512-byte cache**, not the 512 MiB
-this said: rasterio hands ``GDAL_CACHEMAX`` straight to ``GDALSetCacheMax64``,
-which counts bytes, so ``Env(GDAL_CACHEMAX=512)`` meant no cache at all. The
-warper re-decoded every source block for every tile it touched: one instant of
-``montilla-test`` took 33.6 s, of which 22.9 s were warp reads (26 ms per
-4-band z19 tile against 4.8 ms with a cache). With the cache it takes 17.3 s,
-and the PMTiles come out byte for byte the same.
-
-64 MiB because the knee is lower than that on the measured instant (8 MiB:
-20.7 s, 32: 17.9, 64: 17.3, 128: 16.9, 512: 17.4) and the source stack is now
-tiled (see :func:`_as_dataset`), so what a tile needs no longer grows with the
-width of the city.
-"""
-
-
-def block_cache_env() -> rasterio.Env:
-    """The GDAL environment of a render: ``GDAL_CACHE_MB``, given to GDAL in bytes."""
-    return rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MB * 1024 * 1024)
 
 
 TileState = npt.NDArray[np.uint8]
@@ -433,7 +409,7 @@ def _as_dataset(
 
     In RAM, for a reason that no longer holds. It was measured as 68 s from a
     ``MemoryFile`` against 137 s from a temporary GTiff on ``cordoba-test``, but
-    with the block cache at 512 bytes (see :data:`GDAL_CACHE_MB`): the warper
+    with the block cache at 512 bytes (see :data:`shade_raster.GDAL_CACHE_MB`): the warper
     re-decoded every block for every tile, and the file system paid for it
     twice. With the real cache the two cost the same -- S8.2 measured -0.5% on
     ``montilla-test`` and -0.2% on Montilla, same PMTiles -- and the file takes
@@ -531,7 +507,7 @@ def write_pyramids(
     # GDAL's block cache defaults to 5% of physical RAM *per process*, which on
     # a render pool is several GiB of budget nobody asked for. Capped, but not
     # removed: neighbouring tiles share source blocks, and without a cache the
-    # warper decodes them again for every tile (see GDAL_CACHE_MB).
+    # warper decodes them again for every tile (see shade_raster.GDAL_CACHE_MB).
     stack_env = block_cache_env()
     ground_scale = math.cos(math.radians((south + north) / 2.0))
     with ExitStack() as stack:
@@ -842,7 +818,12 @@ def render_unit(job: RenderJob) -> RenderResult:
     The same function on both paths -- called directly in serial, submitted to
     the pool in parallel -- so the two cannot drift apart.
     """
-    result = _render_static(job) if job.static is not None else _render_instant(job)
+    # The whole unit under the pinned cache, not only its warp: GDALSetCacheMax
+    # is sticky and rasterio's Env does not restore it on exit, so until S8.3 a
+    # worker's first unit read its fields with GDAL's default of 5% of RAM and
+    # only the later ones with GDAL_CACHE_MB.
+    with block_cache_env():
+        result = _render_static(job) if job.static is not None else _render_instant(job)
     # Stamped here, on the way out of the worker, because this is the one place
     # every unit passes through and the peak is only meaningful after the work.
     snapshot = rss_snapshot()

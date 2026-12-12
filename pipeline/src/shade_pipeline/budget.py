@@ -209,7 +209,7 @@ TILES_BASE_BYTES: Final = 360 * 1024 * 1024
 """What one render worker costs before any city-sized array exists.
 
 Interpreter, numpy, rasterio and GDAL are ~180 MiB of it, GDAL's block cache
-64 MiB -- pinned by ``tiles.GDAL_CACHE_MB`` rather than left at its default of
+64 MiB -- pinned by ``shade_raster.GDAL_CACHE_MB`` rather than left at its default of
 5% of physical RAM, precisely so this stays a constant instead of a fraction of
 whatever machine is running -- and the rest is headroom. (Until 2026-12-12 the
 cache was really 512 bytes, so the measurements behind this constant never

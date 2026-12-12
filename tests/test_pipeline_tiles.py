@@ -934,7 +934,7 @@ def test_the_render_block_cache_reaches_gdal_in_bytes() -> None:
     """
     from rasterio._env import get_gdal_config
 
-    from shade_pipeline.tiles import GDAL_CACHE_MB, block_cache_env
+    from shade_pipeline.shade_raster import GDAL_CACHE_MB, block_cache_env
 
     with block_cache_env():
         assert get_gdal_config("GDAL_CACHEMAX") == GDAL_CACHE_MB * 1024 * 1024

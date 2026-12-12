@@ -53,6 +53,36 @@ from shade_core.artifacts import (
 from shade_core.shade import NO_BLOCKER, Landcover
 from shade_core.solar import SunPosition
 
+GDAL_CACHE_MB: Final = 64
+"""Block cache a render worker or a graph pass is allowed, in MiB (GDAL's default is 5% of RAM).
+
+Pinned so the phase's memory is a number instead of a fraction of whatever
+machine is running -- which is what lets :mod:`shade_pipeline.budget` price a
+worker at all. See :func:`block_cache_env` for how it reaches GDAL.
+
+**Until 2026-12-12 every render ran with a 512-byte cache**, not the 512 MiB
+this said: rasterio hands ``GDAL_CACHEMAX`` straight to ``GDALSetCacheMax64``,
+which counts bytes, so ``Env(GDAL_CACHEMAX=512)`` meant no cache at all. The
+warper re-decoded every source block for every tile it touched: one instant of
+``montilla-test`` took 33.6 s, of which 22.9 s were warp reads (26 ms per
+4-band z19 tile against 4.8 ms with a cache). With the cache it takes 17.3 s,
+and the PMTiles come out byte for byte the same.
+
+64 MiB because the knee is lower than that on the measured instant (8 MiB:
+20.7 s, 32: 17.9, 64: 17.3, 128: 16.9, 512: 17.4) and the source stack is now
+tiled (see :func:`_as_dataset`), so what a tile needs no longer grows with the
+width of the city.
+
+Lives here and not in :mod:`shade_pipeline.tiles` because the graph's
+:func:`compute_state_raster` needs it too, and ``tiles`` imports this module.
+"""
+
+
+def block_cache_env() -> rasterio.Env:
+    """The GDAL environment of a render: ``GDAL_CACHE_MB``, given to GDAL in bytes."""
+    return rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MB * 1024 * 1024)
+
+
 STATE_SUN: Final = 0
 STATE_SHADE_BUILDING: Final = 1
 STATE_SHADE_VEGETATION: Final = 2
@@ -296,7 +326,15 @@ def compute_state_raster(artifact_dir: str | Path, sun: SunPosition) -> npt.NDAr
 
     Artifacts without ``horizon_noveg.tif`` fall back to the pre-decomposition
     states, which is exactly what they encoded.
+
+    Runs under :func:`block_cache_env`: the graph calls this 83 times in one
+    process, and outside it GDAL caches blocks up to 5% of the machine's RAM.
     """
+    with block_cache_env():
+        return _state_raster(artifact_dir, sun)
+
+
+def _state_raster(artifact_dir: str | Path, sun: SunPosition) -> npt.NDArray[np.uint8]:
     if not sun.is_up:
         raise ValueError(
             f"sun elevation {sun.elevation_deg:.2f} deg is below the horizon; "
