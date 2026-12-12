@@ -33,6 +33,7 @@ tie-break compares raw uint8 bands (the dequantization scale is positive
 and monotonic, so order and ties survive quantization).
 """
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -40,11 +41,13 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 import rasterio
+from rasterio.windows import Window
 from scipy import ndimage
 
 from shade_core.artifacts import (
     BLOCKER_CLASS_FILENAME,
     CANOPY_FILENAME,
+    COVERAGE_FILENAME,
     HORIZON_FILENAME,
     HORIZON_NOVEG_FILENAME,
     LANDCOVER_FILENAME,
@@ -52,6 +55,7 @@ from shade_core.artifacts import (
 )
 from shade_core.shade import NO_BLOCKER, Landcover
 from shade_core.solar import SunPosition
+from shade_pipeline import strips
 
 GDAL_CACHE_MB: Final = 64
 """Block cache a render worker or a graph pass is allowed, in MiB (GDAL's default is 5% of RAM).
@@ -224,84 +228,230 @@ def compose_state(
     return state
 
 
+def read_npy_rows(path: str | Path, start: int, stop: int) -> npt.NDArray[np.float32]:
+    """Rows ``start:stop`` of a 2D C-order ``.npy``, read with a plain file read.
+
+    Not ``np.load(mmap_mode="r")``: pages of a memmap stay mapped into the
+    process as long as anything still views them, and a render worker's
+    ``VmHWM`` -- what the budget measures -- would grow by the whole file over
+    a pass of strips. A read keeps only the strip.
+    """
+    with open(path, "rb") as handle:
+        version = np.lib.format.read_magic(handle)
+        if version == (1, 0):
+            shape, fortran, dtype = np.lib.format.read_array_header_1_0(handle)
+        else:
+            shape, fortran, dtype = np.lib.format.read_array_header_2_0(handle)
+        if fortran or len(shape) != 2:
+            raise ValueError(f"{path}: expected a 2D C-order array, got shape {shape}")
+        cols = shape[1]
+        count = (stop - start) * cols
+        rows_read: npt.NDArray[np.float32] = np.fromfile(
+            handle, dtype=dtype, count=count, offset=start * cols * dtype.itemsize
+        ).reshape(stop - start, cols)
+    return rows_read
+
+
+def npy_shape(path: str | Path) -> tuple[int, ...]:
+    """The shape of a ``.npy`` from its header, without reading the data."""
+    with open(path, "rb") as handle:
+        version = np.lib.format.read_magic(handle)
+        if version == (1, 0):
+            shape, _fortran, _dtype = np.lib.format.read_array_header_1_0(handle)
+        else:
+            shape, _fortran, _dtype = np.lib.format.read_array_header_2_0(handle)
+    return tuple(shape)
+
+
+def uncovered_rows(
+    coverage: rasterio.DatasetReader | None, start: int, stop: int, cols: int
+) -> npt.NDArray[np.uint8]:
+    """1 where the build never computed anything, 0 elsewhere, for rows ``start:stop``.
+
+    Every raster of a city covers the whole bbox, area or no area, so the
+    layers have to hide what was never computed themselves. ``STATE_OUTSIDE``
+    is already transparent in all three palettes and already means "nothing to
+    say here" (it is what roofs get), so an uncovered pixel needs no new state
+    and no client change: it simply never paints. All zeros when the city has
+    no ``coverage.tif`` (it computed its whole bbox).
+    """
+    if coverage is None:
+        return np.zeros((stop - start, cols), dtype=np.uint8)
+    band = coverage.read([1], window=Window(0, start, cols, stop - start))[0]
+    uncovered: npt.NDArray[np.uint8] = (band == 0).astype(np.uint8)
+    return uncovered
+
+
+class InstantSources:
+    """The artifacts one instant reads, opened once and read a span of rows at a time.
+
+    Both :func:`read_shade_fields` (the whole raster) and the strips of the
+    tile render and of :func:`compute_state_raster` go through here, so the
+    interpolation exists once and a strip cannot drift from the whole. Every
+    operation is per pixel -- two flanking bands of a cube, compared or
+    interpolated in place -- which is why a strip needs no rows from its
+    neighbours (``shade-docs: learning/algebra-de-mapas.md``).
+    """
+
+    def __init__(self, artifact_dir: str | Path, sun: SunPosition) -> None:
+        if not sun.is_up:
+            raise ValueError(
+                f"sun elevation {sun.elevation_deg:.2f} deg is below the horizon; "
+                "night has no shade raster"
+            )
+        directory = Path(artifact_dir)
+        self._stack = ExitStack()
+        try:
+            self._horizon = self._stack.enter_context(rasterio.open(directory / HORIZON_FILENAME))
+            self._blocker = self._stack.enter_context(
+                rasterio.open(directory / BLOCKER_CLASS_FILENAME)
+            )
+            noveg_path = directory / HORIZON_NOVEG_FILENAME
+            self._noveg = (
+                self._stack.enter_context(rasterio.open(noveg_path))
+                if noveg_path.exists()
+                else None
+            )
+            canopy_path = directory / CANOPY_FILENAME
+            if not canopy_path.exists():
+                raise FileNotFoundError(
+                    f"{canopy_path} missing; artifacts predate the canopy mask -- "
+                    "run `shade-engine canopy <city>` to derive it"
+                )
+            self._canopy = self._stack.enter_context(rasterio.open(canopy_path))
+            coverage_path = directory / COVERAGE_FILENAME
+            self.coverage = (
+                self._stack.enter_context(rasterio.open(coverage_path))
+                if coverage_path.exists()
+                else None
+            )
+        except BaseException:
+            self._stack.close()
+            raise
+        self.rows, self.cols = self._horizon.height, self._horizon.width
+        self._elevation_deg = sun.elevation_deg
+        # Same sector arithmetic as HorizonGrid.horizon_at: the sun's azimuth
+        # falls between sectors `lower` and `upper` (wrapping 360 -> 0).
+        sectors = self._horizon.count
+        position = (sun.azimuth_deg % 360.0) / (360.0 / sectors)
+        self._lower = int(position) % sectors
+        self._upper = (self._lower + 1) % sectors
+        self._fraction = position - int(position)
+        self._scale = float(self._horizon.tags()["angle_max_deg"]) / 255.0
+
+    def __enter__(self) -> InstantSources:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stack.close()
+
+    def _flanks(
+        self, dataset: rasterio.DatasetReader, start: int, stop: int
+    ) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]:
+        # List indexes (3D result, first band taken) instead of an int index:
+        # rasterio's single-band path sets the shape in place, which numpy
+        # 2.5 deprecates. Same workaround as shade_core.artifacts.
+        window = Window(0, start, self.cols, stop - start)
+        return (
+            dataset.read([self._lower + 1], window=window)[0],
+            dataset.read([self._upper + 1], window=window)[0],
+        )
+
+    def _interpolate(
+        self, lower_q: npt.NDArray[np.uint8], upper_q: npt.NDArray[np.uint8]
+    ) -> npt.NDArray[np.float32]:
+        # Dequantize and interpolate in float32, matching core's scalar path
+        # (python-float scalars stay "weak" under NEP 50, so the ops run in
+        # float32).
+        fraction, scale = self._fraction, self._scale
+        horizon: npt.NDArray[np.float32] = (1.0 - fraction) * (
+            lower_q.astype(np.float32) * np.float32(scale)
+        ) + fraction * (upper_q.astype(np.float32) * np.float32(scale))
+        return horizon
+
+    def fields(
+        self, start: int, stop: int
+    ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], npt.NDArray[np.uint8]]:
+        """(margin, margin_noveg, blocker) for rows ``start:stop``.
+
+        Margin is horizon angle minus sun elevation: positive means shade.
+        """
+        elevation = np.float32(self._elevation_deg)
+        lower_q, upper_q = self._flanks(self._horizon, start, stop)
+        margin = (self._interpolate(lower_q, upper_q) - elevation).astype(np.float32)
+        blocker_lower, blocker_upper = self._flanks(self._blocker, start, stop)
+        blocker = np.where(lower_q >= upper_q, blocker_lower, blocker_upper)
+        del lower_q, upper_q, blocker_lower, blocker_upper
+        if self._noveg is not None:
+            noveg_lower_q, noveg_upper_q = self._flanks(self._noveg, start, stop)
+            margin_noveg = (self._interpolate(noveg_lower_q, noveg_upper_q) - elevation).astype(
+                np.float32
+            )
+        else:
+            # Artifacts predating ADR-017 encoded exactly this: without the
+            # second cube, "would it hold with the trees felled" can only be
+            # answered by the blocker class. A tiny positive margin reproduces
+            # the boolean.
+            holds = (margin > 0.0) & (blocker != Landcover.VEGETATION)
+            margin_noveg = np.where(holds, np.float32(1.0), np.float32(-1.0)).astype(np.float32)
+        return margin, margin_noveg, blocker
+
+    def state(self, start: int, stop: int) -> npt.NDArray[np.uint8]:
+        """Shade state codes for rows ``start:stop``; see :func:`compute_state_raster`."""
+        lower_q, upper_q = self._flanks(self._horizon, start, stop)
+        # The comparison promotes to float64 via a *strong* np.float64 scalar:
+        # core compares against float(interpolated), and a weak python float
+        # here would silently demote the sun's elevation to float32, flipping
+        # verdicts on boundary pixels.
+        shaded = np.float64(self._elevation_deg) < self._interpolate(lower_q, upper_q)
+        # Contributing sector, vectorized: of the two flanking sectors, the one
+        # with the higher skyline (ties go to lower, core's `>=`). Comparing the
+        # raw uint8 bands is equivalent to comparing the dequantized floats.
+        blocker_lower, blocker_upper = self._flanks(self._blocker, start, stop)
+        blocker = np.where(lower_q >= upper_q, blocker_lower, blocker_upper)
+        # Would the sun still be blocked with the trees felled? A building
+        # blocker answers itself (the vegetation-free skyline reaches at least
+        # its angle), so `holds` only ever differs from `shaded` on vegetation
+        # blockers -- and without the cube the old artifacts' answer was "no".
+        if self._noveg is not None:
+            noveg_lower_q, noveg_upper_q = self._flanks(self._noveg, start, stop)
+            holds = np.float64(self._elevation_deg) < self._interpolate(
+                noveg_lower_q, noveg_upper_q
+            )
+        else:
+            holds = shaded & (blocker != Landcover.VEGETATION)
+        canopy = self._canopy.read([1], window=Window(0, start, self.cols, stop - start))[0]
+        return compose_state(shaded=shaded, holds=holds, blocker=blocker, under_canopy=canopy != 0)
+
+
 def read_shade_fields(
     artifact_dir: str | Path, sun: SunPosition, work_dir: str | Path | None = None
 ) -> ShadeFields:
-    """Every continuous field one instant needs, at the artifacts' resolution.
+    """Every continuous field one instant needs, at the artifacts' resolution, whole.
 
     Reads the same two flanking horizon bands as :func:`compute_state_raster`
     and interpolates them in azimuth identically; what it does *not* do is
     compare them against the sun. That comparison is the caller's, and doing
     it later is what buys the sub-pixel boundary.
 
+    The tile render no longer calls this: since S8.3 it reads the same fields a
+    strip at a time from :class:`InstantSources`. This is the whole-raster form
+    the tests hold the strips against, and the one for one-off callers.
     ``work_dir`` holds the two signed distances already computed by
-    :func:`write_mask_distances`, which is how the tile render calls this: they
-    do not depend on the sun. Without it they are computed here, the original
-    path, kept so the two can be compared and for one-off callers.
+    :func:`write_mask_distances`; without it they are computed here.
     """
     directory = Path(artifact_dir)
-    if not sun.is_up:
-        raise ValueError(
-            f"sun elevation {sun.elevation_deg:.2f} deg is below the horizon; "
-            "night has no shade raster"
-        )
-    with rasterio.open(directory / HORIZON_FILENAME) as src:
-        sectors = src.count
-        angle_max_deg = float(src.tags()["angle_max_deg"])
-        position = (sun.azimuth_deg % 360.0) / (360.0 / sectors)
-        lower = int(position) % sectors
-        upper = (lower + 1) % sectors
-        fraction = position - int(position)
-        lower_q = src.read([lower + 1])[0]
-        upper_q = src.read([upper + 1])[0]
-
-    scale = angle_max_deg / 255.0
-    elevation = np.float32(sun.elevation_deg)
-    horizon = (1.0 - fraction) * (lower_q.astype(np.float32) * np.float32(scale)) + fraction * (
-        upper_q.astype(np.float32) * np.float32(scale)
-    )
-    margin = (horizon - elevation).astype(np.float32)
-    del horizon
-
-    with rasterio.open(directory / BLOCKER_CLASS_FILENAME) as src:
-        blocker_lower = src.read([lower + 1])[0]
-        blocker_upper = src.read([upper + 1])[0]
-    blocker = np.where(lower_q >= upper_q, blocker_lower, blocker_upper)
-    del lower_q, upper_q, blocker_lower, blocker_upper
-
-    noveg_path = directory / HORIZON_NOVEG_FILENAME
-    if noveg_path.exists():
-        with rasterio.open(noveg_path) as src:
-            noveg_lower_q = src.read([lower + 1])[0]
-            noveg_upper_q = src.read([upper + 1])[0]
-        horizon_noveg = (1.0 - fraction) * (
-            noveg_lower_q.astype(np.float32) * np.float32(scale)
-        ) + fraction * (noveg_upper_q.astype(np.float32) * np.float32(scale))
-        margin_noveg = (horizon_noveg - elevation).astype(np.float32)
-        del noveg_lower_q, noveg_upper_q, horizon_noveg
-    else:
-        # Artifacts predating ADR-017 encoded exactly this: without the second
-        # cube, "would it hold with the trees felled" can only be answered by
-        # the blocker class. A tiny positive margin reproduces the boolean.
-        holds = (margin > 0.0) & (blocker != Landcover.VEGETATION)
-        margin_noveg = np.where(holds, np.float32(1.0), np.float32(-1.0)).astype(np.float32)
-
-    canopy_path = directory / CANOPY_FILENAME
-    if not canopy_path.exists():
-        raise FileNotFoundError(
-            f"{canopy_path} missing; artifacts predate the canopy mask -- "
-            "run `shade-engine canopy <city>` to derive it"
-        )
+    with InstantSources(directory, sun) as sources:
+        margin, margin_noveg, blocker = sources.fields(0, sources.rows)
     if work_dir is not None:
         roof_distance, canopy_distance = load_mask_distances(work_dir)
     else:
-        with rasterio.open(canopy_path) as src:
+        with rasterio.open(directory / CANOPY_FILENAME) as src:
             canopy = src.read()[0] != 0
         with rasterio.open(directory / LANDCOVER_FILENAME) as src:
             roof = src.read()[0] == Landcover.BUILDING
         roof_distance, canopy_distance = signed_distance(roof), signed_distance(canopy)
         del roof, canopy
-
     covered = load_coverage(directory)
     return ShadeFields(
         margin=margin,
@@ -313,7 +463,9 @@ def read_shade_fields(
     )
 
 
-def compute_state_raster(artifact_dir: str | Path, sun: SunPosition) -> npt.NDArray[np.uint8]:
+def compute_state_raster(
+    artifact_dir: str | Path, sun: SunPosition, *, strip_rows: int | None = None
+) -> npt.NDArray[np.uint8]:
     """Shade state code per pixel of a city's artifacts under a given sun.
 
     Mirrors :func:`shade_core.shade.is_shaded` decision by decision: canopy
@@ -327,80 +479,18 @@ def compute_state_raster(artifact_dir: str | Path, sun: SunPosition) -> npt.NDAr
     Artifacts without ``horizon_noveg.tif`` fall back to the pre-decomposition
     states, which is exactly what they encoded.
 
-    Runs under :func:`block_cache_env`: the graph calls this 83 times in one
-    process, and outside it GDAL caches blocks up to 5% of the machine's RAM.
+    Computed a strip of rows at a time into the one array it returns (1 B per
+    pixel), so the peak is the result plus one strip and not the ~26 B per
+    pixel of interpolating the whole city at once (S8.3: Barcelona's graph went
+    from 5.5 GiB per pass). ``strip_rows`` overrides the default height; the
+    result is the same for any. Runs under :func:`block_cache_env`: the graph
+    calls this 83 times in one process, and outside it GDAL caches blocks up to
+    5% of the machine's RAM. Sampling the edges strip by strip, without the
+    whole array, would be the next step if the graph ever needs it.
     """
-    with block_cache_env():
-        return _state_raster(artifact_dir, sun)
-
-
-def _state_raster(artifact_dir: str | Path, sun: SunPosition) -> npt.NDArray[np.uint8]:
-    if not sun.is_up:
-        raise ValueError(
-            f"sun elevation {sun.elevation_deg:.2f} deg is below the horizon; "
-            "night has no shade raster"
-        )
-    directory = Path(artifact_dir)
-
-    with rasterio.open(directory / HORIZON_FILENAME) as src:
-        sectors = src.count
-        angle_max_deg = float(src.tags()["angle_max_deg"])
-        # Same sector arithmetic as HorizonGrid.horizon_at: the sun's azimuth
-        # falls between sectors `lower` and `upper` (wrapping 360 -> 0).
-        position = (sun.azimuth_deg % 360.0) / (360.0 / sectors)
-        lower = int(position) % sectors
-        upper = (lower + 1) % sectors
-        fraction = position - int(position)
-        # List indexes (3D result, first band taken) instead of an int index:
-        # rasterio's single-band path sets the shape in place, which numpy
-        # 2.5 deprecates. Same workaround as shade_core.artifacts.
-        lower_q = src.read([lower + 1])[0]
-        upper_q = src.read([upper + 1])[0]
-
-    # Dequantize and interpolate in float32, matching core's scalar path
-    # (python-float scalars stay "weak" under NEP 50, so the ops run in
-    # float32). The comparison then promotes to float64 via a *strong*
-    # np.float64 scalar: core compares against float(interpolated), and a
-    # weak python float here would silently demote the sun's elevation to
-    # float32, flipping verdicts on boundary pixels.
-    scale = angle_max_deg / 255.0
-    horizon = (1.0 - fraction) * (lower_q.astype(np.float32) * np.float32(scale)) + fraction * (
-        upper_q.astype(np.float32) * np.float32(scale)
-    )
-    shaded = np.float64(sun.elevation_deg) < horizon
-
-    with rasterio.open(directory / BLOCKER_CLASS_FILENAME) as src:
-        blocker_lower = src.read([lower + 1])[0]
-        blocker_upper = src.read([upper + 1])[0]
-    # Contributing sector, vectorized: of the two flanking sectors, the one
-    # with the higher skyline (ties go to lower, core's `>=`). Comparing the
-    # raw uint8 bands is equivalent to comparing the dequantized floats.
-    blocker = np.where(lower_q >= upper_q, blocker_lower, blocker_upper)
-
-    # Would the sun still be blocked with the trees felled? A building blocker
-    # answers itself (the vegetation-free skyline reaches at least its angle),
-    # so `holds` only ever differs from `shaded` on vegetation blockers -- and
-    # without the cube the old artifacts' implicit answer was "no".
-    noveg_path = directory / HORIZON_NOVEG_FILENAME
-    if noveg_path.exists():
-        with rasterio.open(noveg_path) as src:
-            noveg_lower_q = src.read([lower + 1])[0]
-            noveg_upper_q = src.read([upper + 1])[0]
-        horizon_noveg = (1.0 - fraction) * (
-            noveg_lower_q.astype(np.float32) * np.float32(scale)
-        ) + fraction * (noveg_upper_q.astype(np.float32) * np.float32(scale))
-        holds = np.float64(sun.elevation_deg) < horizon_noveg
-    else:
-        holds = shaded & (blocker != Landcover.VEGETATION)
-
-    # read()[0] instead of read(1): rasterio's single-band path reshapes in
-    # place, which numpy 2.5 deprecates.
-    canopy_path = directory / CANOPY_FILENAME
-    if not canopy_path.exists():
-        raise FileNotFoundError(
-            f"{canopy_path} missing; artifacts predate the canopy mask -- "
-            "run `shade-engine canopy <city>` to derive it"
-        )
-    with rasterio.open(canopy_path) as src:
-        canopy = src.read()[0]
-    return compose_state(shaded=shaded, holds=holds, blocker=blocker, under_canopy=canopy != 0)
+    with block_cache_env(), InstantSources(artifact_dir, sun) as sources:
+        height = strip_rows or strips.strip_rows(sources.rows, sources.cols)
+        state = np.empty((sources.rows, sources.cols), dtype=np.uint8)
+        for start, stop in strips.strip_spans(sources.rows, height):
+            state[start:stop] = sources.state(start, stop)
+    return state

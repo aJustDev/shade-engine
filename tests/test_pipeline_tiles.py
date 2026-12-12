@@ -33,6 +33,7 @@ from shade_core.shade import (
 )
 from shade_core.solar import SunPosition, sun_position
 from shade_pipeline import budget
+from shade_pipeline import tiles as tiles_module
 from shade_pipeline.budget import MemoryBudgetError
 from shade_pipeline.cadastre import (
     CADASTRE_FILENAME,
@@ -42,7 +43,10 @@ from shade_pipeline.cadastre import (
 from shade_pipeline.cli import app
 from shade_pipeline.cog import write_cog
 from shade_pipeline.grid import transform_from_bbox
+from shade_pipeline.relief import hillshade
 from shade_pipeline.shade_raster import (
+    CANOPY_DISTANCE_FILENAME,
+    ROOF_DISTANCE_FILENAME,
     STATE_OUTSIDE,
     STATE_SHADE_BOTH,
     STATE_SHADE_BUILDING,
@@ -50,6 +54,8 @@ from shade_pipeline.shade_raster import (
     STATE_SHADE_VEGETATION,
     STATE_SUN,
     compute_state_raster,
+    read_shade_fields,
+    signed_distance,
     write_mask_distances,
 )
 from shade_pipeline.tiles import (
@@ -63,6 +69,7 @@ from shade_pipeline.tiles import (
     PALETTE_STATES,
     RELIEF_COLORS,
     RELIEF_NONE,
+    RELIEF_SMOOTH_SIGMA_PX,
     RELIEF_STATES,
     RELIEF_TILES_FILENAME,
     RELIEF_TONES,
@@ -70,6 +77,9 @@ from shade_pipeline.tiles import (
     STATIC_FILENAMES,
     TILES_DIRNAME,
     RenderJob,
+    _instant_plans,
+    _outputs,
+    _static_plan,
     bounds_wgs84,
     build_tiles,
     palette_bytes,
@@ -77,6 +87,7 @@ from shade_pipeline.tiles import (
     season_preset_instants,
     transparent_states,
     write_instant_pmtiles,
+    write_pyramids,
 )
 
 CORDOBA_LAT, CORDOBA_LON = 37.88, -4.78
@@ -761,46 +772,191 @@ def _plant_canopy(target: Path) -> None:
     write_cog(target / artifacts.CANOPY_FILENAME, canopy, canopy_transform, canopy_crs)
 
 
-def test_distances_computed_once_render_the_same_bytes(built_city: Path, tmp_path: Path) -> None:
-    """S8.1's contract: the distances read from the render's work files, byte for byte.
+def _job(
+    target: Path,
+    tiles_dir: Path,
+    *,
+    work_dir: Path | None = None,
+    strip_rows: int | None = None,
+    when: datetime | None = None,
+    static: str | None = None,
+) -> RenderJob:
+    """A render job over ``target``, built as ``build_tiles`` builds them."""
+    metadata = artifacts.load_metadata(target)
+    west, south, east, north = bounds_wgs84(metadata.crs, metadata.bbox)
+    sun = None
+    if when is not None:
+        sun = sun_position((south + north) / 2.0, (west + east) / 2.0, when)
+    return RenderJob(
+        artifact_dir=target,
+        tiles_dir=tiles_dir,
+        transform=transform_from_bbox(metadata.bbox, metadata.resolution_m),
+        crs=metadata.crs,
+        bounds=(west, south, east, north),
+        min_zoom=14,
+        max_zoom=18,
+        city_name=CUBE_CITY.name,
+        attribution=tuple(metadata.attribution),
+        when=when,
+        sun=sun,
+        static=static,
+        work_dir=work_dir,
+        strip_rows=strip_rows,
+    )
 
-    Every unit that uses them -- the instant and the three static sets -- is
-    rendered twice from the same job: once computing the roof and crown
-    distances itself, the path before S8.1, and once reading them from what
-    :func:`write_mask_distances` left. Not one byte of any archive may move.
+
+def _render_whole(job: RenderJob) -> None:
+    """The pre-S8.3 render of one unit: whole arrays, an in-memory stack.
+
+    Built here from the public pieces -- the whole-raster fields, the signed
+    distances, the hillshade, the coverage mask -- and the same outputs the
+    unit writes, so the strips are held against what the render used to be.
+    """
+    target = Path(job.artifact_dir)
+    covered = artifacts.load_coverage(target)
+    with rasterio.open(target / artifacts.LANDCOVER_FILENAME) as src:
+        roof = signed_distance(src.read()[0] == Landcover.BUILDING)
+    shape = roof.shape
+    uncovered = np.zeros(shape, np.uint8) if covered is None else (~covered).astype(np.uint8)
+    states: tuple[int, ...]
+    if job.static is None:
+        assert job.sun is not None
+        fields = read_shade_fields(target, job.sun)
+        continuous = np.stack(
+            [fields.margin, fields.margin_noveg, fields.roof_distance, fields.canopy_distance]
+        )
+        categorical = np.stack([fields.blocker, uncovered])
+        plans, states = _instant_plans(job), PALETTE_STATES
+    else:
+        plans, states = _static_plan(job)
+        categorical = uncovered[np.newaxis]
+        if job.static == "relief":
+            with rasterio.open(target / artifacts.DSM_FILENAME) as src:
+                surface = src.read()[0]
+                resolution_m = abs(src.transform.a)
+            lit = hillshade(surface, resolution_m, smooth_sigma_px=RELIEF_SMOOTH_SIGMA_PX)
+            continuous = np.stack([lit, roof]).astype(np.float32)
+        elif job.static == "canopy":
+            with rasterio.open(target / artifacts.CANOPY_FILENAME) as src:
+                continuous = signed_distance(src.read()[0] != 0)[np.newaxis]
+        else:
+            continuous = roof[np.newaxis]
+    write_pyramids(
+        _outputs(job, plans, states),
+        continuous=continuous,
+        categorical=categorical,
+        transform=job.transform,
+        crs=job.crs,
+        bounds=job.bounds,
+        min_zoom=job.min_zoom,
+        max_zoom=job.max_zoom,
+    )
+
+
+def _units(
+    target: Path, tiles_dir: Path, work_dir: Path | None = None, strip_rows: int | None = None
+) -> list[RenderJob]:
+    """The instant and the three static sets of one render."""
+    jobs = [_job(target, tiles_dir, when=WINTER_NOON, work_dir=work_dir, strip_rows=strip_rows)]
+    jobs += [
+        _job(target, tiles_dir, static=name, work_dir=work_dir, strip_rows=strip_rows)
+        for name in STATIC_FILENAMES
+    ]
+    return jobs
+
+
+@pytest.mark.parametrize("strip_rows", [1, 7, 64, None])
+@pytest.mark.parametrize("city", ["built_city", "masked_city"])
+def test_strips_render_the_same_bytes(
+    city: str, strip_rows: int | None, request: pytest.FixtureRequest, tmp_path: Path
+) -> None:
+    """S8.3's contract: by strips of any height, the same archives as whole.
+
+    Every unit -- the instant and the three static sets -- produced a strip at
+    a time into a stack on disk, against the render as it was: whole arrays
+    in a ``MemoryFile``. One-row strips, strips that do not divide the raster
+    (7), several blocks' worth (64) and the default; the city with no area and
+    the one with half of it uncovered, which is what reads ``coverage.tif`` by
+    windows. Not one byte may move.
     """
     target = tmp_path / "city"
-    shutil.copytree(built_city, target)
+    shutil.copytree(request.getfixturevalue(city), target)
     _plant_canopy(target)
     work = tmp_path / "work"
     work.mkdir()
     write_mask_distances(target, work)
-    metadata = artifacts.load_metadata(target)
-    west, south, east, north = bounds_wgs84(metadata.crs, metadata.bbox)
-    sun = sun_position((south + north) / 2.0, (west + east) / 2.0, WINTER_NOON)
-    rendered = {}
-    for name, work_dir in (("computed", None), ("read", work)):
-        tiles_dir = tmp_path / name
-        tiles_dir.mkdir()
-        common = {
-            "artifact_dir": target,
-            "tiles_dir": tiles_dir,
-            "transform": transform_from_bbox(metadata.bbox, metadata.resolution_m),
-            "crs": metadata.crs,
-            "bounds": (west, south, east, north),
-            "min_zoom": 14,
-            "max_zoom": 18,
-            "city_name": CUBE_CITY.name,
-            "attribution": tuple(metadata.attribution),
-            "work_dir": work_dir,
-        }
-        render_unit(RenderJob(**common, when=WINTER_NOON, sun=sun))
-        for static in STATIC_FILENAMES:
-            render_unit(RenderJob(**common, static=static))
-        rendered[name] = _pyramids(tiles_dir)
+    strips_dir, whole_dir = tmp_path / "strips", tmp_path / "whole"
+    strips_dir.mkdir()
+    whole_dir.mkdir()
+    for job in _units(target, strips_dir, work_dir=work, strip_rows=strip_rows):
+        render_unit(job)
+    for job in _units(target, whole_dir):
+        _render_whole(job)
 
-    assert len(rendered["read"]) == 2 + len(STATIC_FILENAMES)
-    assert rendered["read"] == rendered["computed"]
+    rendered = _pyramids(strips_dir)
+    assert len(rendered) == 2 + len(STATIC_FILENAMES)
+    assert rendered == _pyramids(whole_dir)
+
+
+def test_strips_without_the_noveg_cube_render_the_same_bytes(
+    built_city: Path, tmp_path: Path
+) -> None:
+    """Artifacts from before ADR-017 take the fallback, by strips as well."""
+    target = tmp_path / "city"
+    shutil.copytree(built_city, target)
+    (target / artifacts.HORIZON_NOVEG_FILENAME).unlink()
+    strips_dir, whole_dir = tmp_path / "strips", tmp_path / "whole"
+    strips_dir.mkdir()
+    whole_dir.mkdir()
+    render_unit(_job(target, strips_dir, when=WINTER_NOON, strip_rows=7))
+    _render_whole(_job(target, whole_dir, when=WINTER_NOON))
+    assert _pyramids(strips_dir) == _pyramids(whole_dir)
+
+
+def test_a_unit_leaves_only_the_distances_in_the_work_dir(built_city: Path, tmp_path: Path) -> None:
+    """Each unit's stack lives in its own subdirectory and leaves with it."""
+    work = tmp_path / "work"
+    work.mkdir()
+    write_mask_distances(built_city, work)
+    tiles_dir = tmp_path / "tiles"
+    tiles_dir.mkdir()
+    for job in _units(built_city, tiles_dir, work_dir=work, strip_rows=7):
+        render_unit(job)
+    assert sorted(path.name for path in work.iterdir()) == [
+        CANOPY_DISTANCE_FILENAME,
+        ROOF_DISTANCE_FILENAME,
+    ]
+
+
+def test_a_failed_warp_takes_its_stack_with_it(
+    built_city: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A unit that dies after writing its stack leaves no scratch behind."""
+    work = tmp_path / "work"
+    work.mkdir()
+    write_mask_distances(built_city, work)
+    tiles_dir = tmp_path / "tiles"
+    tiles_dir.mkdir()
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("warp failed")
+
+    monkeypatch.setattr(tiles_module, "_warp_pyramids", broken)
+    with pytest.raises(RuntimeError, match="warp failed"):
+        render_unit(_job(built_city, tiles_dir, when=WINTER_NOON, work_dir=work))
+    assert {path.suffix for path in work.iterdir()} == {".npy"}
+
+
+def test_parallel_strips_match_the_serial_render(built_city: Path, tmp_path: Path) -> None:
+    """Two pool workers on 7-row strips write what one process writes by default."""
+    serial, parallel = tmp_path / "serial", tmp_path / "parallel"
+    for target in (serial, parallel):
+        shutil.copytree(built_city, target)
+    serial_dir = build_tiles(CUBE_CITY, serial, [WINTER_NOON], min_zoom=14, max_zoom=16)
+    parallel_dir = build_tiles(
+        CUBE_CITY, parallel, [WINTER_NOON], min_zoom=14, max_zoom=16, workers=2, strip_rows=7
+    )
+    assert _pyramids(parallel_dir) == _pyramids(serial_dir)
 
 
 def test_the_distances_work_dir_never_lands_in_the_artifacts(
@@ -808,16 +964,17 @@ def test_the_distances_work_dir_never_lands_in_the_artifacts(
 ) -> None:
     """The work files live beside v1/, not in it, and are gone when the render ends.
 
-    Publish sends the artifact directory and its tiles/ whole; a work file
-    left anywhere inside either would ship to the server with the city.
+    Publish sends the artifact directory and its tiles/ whole; a work file or
+    a stack left anywhere inside either would ship to the server with the city.
     """
     target = tmp_path / "city"
     shutil.copytree(built_city, target)
     before = {path.name for path in target.iterdir()}
-    build_tiles(CUBE_CITY, target, [WINTER_NOON], min_zoom=14, max_zoom=15)
+    build_tiles(CUBE_CITY, target, [WINTER_NOON], min_zoom=14, max_zoom=15, strip_rows=7)
     assert {path.name for path in target.iterdir()} - before == {TILES_DIRNAME}
     assert not list(tmp_path.glob(".tiles-work-*"))
     assert not list((target / TILES_DIRNAME).glob("*.npy"))
+    assert not list((target / TILES_DIRNAME).glob("*.tif"))
 
 
 def test_manifest_stays_chronological(built_city: Path, tmp_path: Path) -> None:
@@ -838,11 +995,11 @@ def test_failed_unit_leaves_no_manifest(built_city: Path, tmp_path: Path) -> Non
 
     A manifest promising instants whose .pmtiles nobody wrote is worse than no
     manifest: the client would 404 on every one of them. Here the canopy
-    artifact goes missing after the parent has read the metadata, so the
-    failure happens inside a worker -- which is the case the parent cannot see
-    coming. (The sibling failure, a worker killed outright, arrives as
-    ``BrokenProcessPool`` and is translated the same three lines as in the
-    sweep, where ``fork`` makes it testable.)
+    artifact goes missing after the parent has read the metadata; since S8.1
+    the parent itself trips on it, computing the crown distance once before
+    the pool exists, and the manifest must still not appear. (A worker killed
+    outright arrives as ``BrokenProcessPool`` and is translated the same three
+    lines as in the sweep, where ``fork`` makes it testable.)
     """
     target = tmp_path / "city"
     shutil.copytree(built_city, target)

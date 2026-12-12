@@ -64,15 +64,15 @@ from rasterio.vrt import WarpedVRT
 from rasterio.windows import Window
 
 from shade_core.artifacts import (
-    CANOPY_FILENAME,
+    COVERAGE_FILENAME,
     DSM_FILENAME,
     LANDCOVER_FILENAME,
-    load_coverage,
     load_metadata,
 )
 from shade_core.config import Bbox, CityConfig
 from shade_core.shade import OPAQUE_CANOPY_CAVEAT, Landcover
 from shade_core.solar import SunPosition, sun_position
+from shade_pipeline import strips
 from shade_pipeline.area import read_area, wgs84_geometry
 from shade_pipeline.budget import (
     check_worker_budget,
@@ -89,17 +89,20 @@ from shade_pipeline.outlines import building_outlines, outlines_geojson
 from shade_pipeline.progress import format_bytes, format_duration
 from shade_pipeline.relief import DEFAULT_SMOOTH_SIGMA_PX, hillshade
 from shade_pipeline.shade_raster import (
+    CANOPY_DISTANCE_FILENAME,
+    ROOF_DISTANCE_FILENAME,
     STATE_OUTSIDE,
     STATE_SHADE_BOTH,
     STATE_SHADE_BUILDING,
     STATE_SHADE_OTHER,
     STATE_SHADE_VEGETATION,
     STATE_SUN,
+    InstantSources,
     block_cache_env,
     compose_state,
-    load_mask_distances,
-    read_shade_fields,
-    signed_distance,
+    npy_shape,
+    read_npy_rows,
+    uncovered_rows,
     write_mask_distances,
 )
 
@@ -725,10 +728,16 @@ class RenderJob:
     sun: SunPosition | None = None
     static: str | None = None
     work_dir: Path | None = None
-    """Where :func:`write_mask_distances` left the roof and crown distances.
+    """The render's work directory: the roof and crown distances that
+    :func:`write_mask_distances` left, and a scratch subdirectory per unit for
+    its stack. `build_tiles` fills it in, once per render; None makes the unit
+    make its own, distances included, which is what a direct caller gets."""
+    strip_rows: int | None = None
+    """Rows per strip of the stack; None is :func:`strips.strip_rows`'s default.
 
-    `build_tiles` fills it in, once per render; None makes the unit compute
-    them itself, the path every unit took before S8.1."""
+    In the job and not a module constant because pool workers are fresh
+    interpreters: a monkeypatched constant would never reach them. The output
+    is the same for any height, which is what the tests pin."""
 
     @property
     def label(self) -> str:
@@ -870,68 +879,39 @@ def render_unit(job: RenderJob) -> RenderResult:
     return replace(result, peak_rss_b=None if snapshot is None else snapshot["peak"])
 
 
-def _write(
-    job: RenderJob,
-    plans: Sequence[
-        tuple[
-            str,
-            Callable[[npt.NDArray[np.float32] | None, npt.NDArray[np.uint8] | None], TileState],
-            str,
-            Mapping[int, tuple[int, int, int, int]],
-        ]
-    ],
-    *,
-    continuous: npt.NDArray[np.float32],
-    categorical: npt.NDArray[np.uint8],
-    states: tuple[int, ...] = PALETTE_STATES,
-) -> list[FileSummary]:
-    """Write every plan (filename, compose, label, colors) in a single warp pass."""
-    results = write_pyramids(
-        [
-            PyramidOutput(
-                path=job.tiles_dir / filename,
-                compose=compose,
-                colors=colors,
-                metadata={
-                    "name": f"{job.city_name} {label}",
-                    "attribution": " / ".join(job.attribution),
-                },
-                states=states,
-            )
-            for filename, compose, label, colors in plans
-        ],
-        continuous=continuous,
-        categorical=categorical,
-        transform=job.transform,
-        crs=job.crs,
-        bounds=job.bounds,
-        min_zoom=job.min_zoom,
-        max_zoom=job.max_zoom,
-    )
+Plan = tuple[
+    str,
+    Callable[[npt.NDArray[np.float32] | None, npt.NDArray[np.uint8] | None], TileState],
+    str,
+    Mapping[int, tuple[int, int, int, int]],
+]
+"""One output of a unit: (filename, compose, label, colors)."""
+
+
+def _outputs(job: RenderJob, plans: Sequence[Plan], states: tuple[int, ...]) -> list[PyramidOutput]:
+    """The pyramids a unit writes, from its plans; shared with the tests' reference path."""
     return [
-        FileSummary(filename, written, skipped, (job.tiles_dir / filename).stat().st_size)
-        for (filename, _compose, _label, _colors), (written, skipped) in zip(
-            plans, results, strict=True
+        PyramidOutput(
+            path=job.tiles_dir / filename,
+            compose=compose,
+            colors=colors,
+            metadata={
+                "name": f"{job.city_name} {label}",
+                "attribution": " / ".join(job.attribution),
+            },
+            states=states,
         )
+        for filename, compose, label, colors in plans
     ]
 
 
-def _uncovered_band(directory: Path, shape: tuple[int, ...]) -> npt.NDArray[np.uint8]:
-    """1 where the build never computed anything, 0 elsewhere; all zeros if no area.
-
-    Every raster of a city covers the whole bbox, area or no area, so the
-    layers have to hide what was never computed themselves. STATE_OUTSIDE is
-    already transparent in all three palettes and already means "nothing to
-    say here" (it is what roofs get), so an uncovered pixel needs no new state
-    and no client change: it simply never paints.
-
-    It travels as a categorical band rather than as a mask applied up front
-    because the state is now composed per tile, and this is one of its inputs.
-    """
-    covered = load_coverage(directory)
-    if covered is None:
-        return np.zeros(shape, dtype=np.uint8)
-    return (~covered).astype(np.uint8)
+def _instant_plans(job: RenderJob) -> list[Plan]:
+    """An instant's two disjoint cast-shade sets, folded from one composed state."""
+    assert job.when is not None
+    return [
+        (name, _cast_shade_compose(kind), f"shade ({kind}) {job.when.isoformat()}", SHADE_COLORS)
+        for kind, name in zip(CAST_KINDS, job.filenames, strict=True)
+    ]
 
 
 def _mask_compose(
@@ -956,87 +936,194 @@ def _mask_compose(
     return compose
 
 
+def _static_plan(job: RenderJob) -> tuple[list[Plan], tuple[int, ...]]:
+    """A static set's single output and the palette vocabulary it uses."""
+    (filename,) = job.filenames
+    if job.static == "relief":
+        return [(filename, _relief_compose(), "building relief", RELIEF_COLORS)], RELIEF_STATES
+    if job.static == "canopy":
+        compose = _mask_compose(STATE_SHADE_VEGETATION)
+        return [(filename, compose, "tree canopy", CANOPY_COLORS)], PALETTE_STATES
+    compose = _mask_compose(STATE_SHADE_BUILDING)
+    return [(filename, compose, "buildings (lidar)", BUILDINGS_COLORS)], PALETTE_STATES
+
+
+def _write(
+    job: RenderJob,
+    plans: Sequence[Plan],
+    *,
+    stack: tuple[Path, Path],
+    states: tuple[int, ...] = PALETTE_STATES,
+) -> list[FileSummary]:
+    """Write every plan in a single warp pass over the unit's stack on disk."""
+    fields_path, labels_path = stack
+    with rasterio.open(fields_path) as fields, rasterio.open(labels_path) as labels:
+        results = _warp_pyramids(
+            _outputs(job, plans, states),
+            fields_source=fields,
+            labels_source=labels,
+            categorical_nodata=None,
+            source_resolution=abs(job.transform.a),
+            bounds=job.bounds,
+            min_zoom=job.min_zoom,
+            max_zoom=job.max_zoom,
+        )
+    return [
+        FileSummary(filename, written, skipped, (job.tiles_dir / filename).stat().st_size)
+        for (filename, _compose, _label, _colors), (written, skipped) in zip(
+            plans, results, strict=True
+        )
+    ]
+
+
+@contextmanager
+def _unit_dirs(job: RenderJob) -> Generator[tuple[Path, Path]]:
+    """(work, unit): the render's work directory, and this unit's scratch inside it.
+
+    The unit's subdirectory holds its stack and goes away when the unit ends,
+    failed or not, so a render keeps at most one stack per worker on disk. A
+    job without a work directory (a direct caller) gets a temporary one with
+    the distances computed in it, beside ``v1/`` like the render's.
+    """
+    with ExitStack() as stack:
+        if job.work_dir is None:
+            work = Path(
+                stack.enter_context(
+                    tempfile.TemporaryDirectory(
+                        dir=Path(job.artifact_dir).parent, prefix=".tiles-work-"
+                    )
+                )
+            )
+            write_mask_distances(job.artifact_dir, work)
+        else:
+            work = job.work_dir
+        unit = Path(
+            stack.enter_context(tempfile.TemporaryDirectory(dir=work, prefix=f"{job.label}-"))
+        )
+        yield work, unit
+
+
+def _write_stack(
+    unit: Path,
+    job: RenderJob,
+    *,
+    rows: int,
+    cols: int,
+    fields_count: int,
+    labels_count: int,
+    produce: Callable[[int, int], tuple[npt.NDArray[np.float32], npt.NDArray[np.uint8]]],
+) -> tuple[Path, Path]:
+    """The unit's warp sources as two tiled GTiffs, written a strip of rows at a time.
+
+    ``produce(start, stop)`` returns the strip's continuous bands (float32,
+    NaN off the raster) and its labels (uint8). Only one strip is ever in
+    memory; the warper later reads the files through GDAL's block cache, which
+    S8.2 measured as costing the same as the old in-memory stack. Both files
+    are closed before this returns, and that matters: GDAL keeps dirty blocks
+    per handle, and the warp opens new ones.
+    """
+    height = job.strip_rows or strips.strip_rows(rows, cols)
+    fields_path, labels_path = unit / "fields.tif", unit / "labels.tif"
+    fields_profile = _stack_profile(
+        fields_count, rows, cols, "float32", job.transform, job.crs, float("nan")
+    )
+    labels_profile = _stack_profile(labels_count, rows, cols, "uint8", job.transform, job.crs, None)
+    with (
+        rasterio.open(fields_path, "w", **fields_profile, bigtiff="IF_SAFER") as fields,
+        rasterio.open(labels_path, "w", **labels_profile, bigtiff="IF_SAFER") as labels,
+    ):
+        for start, stop in strips.strip_spans(rows, height):
+            continuous, categorical = produce(start, stop)
+            window = Window(0, start, cols, stop - start)
+            fields.write(continuous, window=window)
+            labels.write(categorical, window=window)
+    return fields_path, labels_path
+
+
+@contextmanager
+def _open_optional(path: Path) -> Generator[rasterio.DatasetReader | None]:
+    """The dataset at ``path`` if it exists, else None (``coverage.tif`` is optional)."""
+    if not path.exists():
+        yield None
+        return
+    with rasterio.open(path) as dataset:
+        yield dataset
+
+
+RELIEF_HALO_ROWS: Final = int(4.0 * RELIEF_SMOOTH_SIGMA_PX + 0.5) + 1 + 2
+"""Rows of DSM read beyond each relief strip, so the strip is exact.
+
+The illumination is focal, not local: a gaussian of radius ``int(4 * sigma +
+0.5)`` (scipy's default truncation, 5 px at sigma 1.2) and then a central
+difference, one more row each side. Rows that far from the edge of what was
+read come out bit for bit as in the whole raster; two more are slack. The
+reflection at the raster's own top and bottom is the same either way, because
+a strip that touches them reads no halo there.
+"""
+
+
+def _illumination_rows(
+    dsm: rasterio.DatasetReader, start: int, stop: int, resolution_m: float
+) -> npt.NDArray[np.float32]:
+    """The relief's illumination for rows ``start:stop``, from a haloed DSM window."""
+    rows, cols = dsm.height, dsm.width
+    top, bottom = max(0, start - RELIEF_HALO_ROWS), min(rows, stop + RELIEF_HALO_ROWS)
+    surface = dsm.read([1], window=Window(0, top, cols, bottom - top))[0]
+    lit = hillshade(surface, resolution_m, smooth_sigma_px=RELIEF_SMOOTH_SIGMA_PX)
+    return lit[start - top : stop - top]
+
+
 def _render_static(job: RenderJob) -> RenderResult:
     """The three hour-independent sets: crowns, LiDAR footprint and relief.
 
     No roof mask on the canopy: a crown overhanging a roof is still a tree.
+    The relief is the buildings again, shaded by their own height instead of
+    filled flat: two neighbours sharing a party wall are one blob in a mask,
+    which has no interior, and the DSM gives them back their shape. Its
+    illumination is computed on the artifact's own grid in the city's
+    projected CRS and travels as a continuous field for the warp to resample;
+    computing it after the reprojection would measure slopes against a Web
+    Mercator metre, which is not one (:mod:`shade_pipeline.relief`).
     """
     start = time.monotonic()
     directory = Path(job.artifact_dir)
-    if job.static == "relief":
-        return _render_relief(job, directory, start)
-    if job.static == "canopy":
-        distance = _mask_distance(job, CANOPY_FILENAME, lambda band: band != 0, crown=True)
-        present, label, colors = (STATE_SHADE_VEGETATION, "tree canopy", CANOPY_COLORS)
-    else:
-        distance = _mask_distance(
-            job, LANDCOVER_FILENAME, lambda band: band == Landcover.BUILDING, crown=False
+    plans, states = _static_plan(job)
+    with (
+        _unit_dirs(job) as (work, unit),
+        _open_optional(directory / COVERAGE_FILENAME) as coverage,
+        ExitStack() as sources,
+    ):
+        produce: Callable[[int, int], tuple[npt.NDArray[np.float32], npt.NDArray[np.uint8]]]
+        if job.static == "relief":
+            dsm = sources.enter_context(rasterio.open(directory / DSM_FILENAME))
+            rows, cols = dsm.height, dsm.width
+            resolution_m = abs(dsm.transform.a)
+
+            def produce(a: int, b: int) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.uint8]]:
+                lit = _illumination_rows(dsm, a, b, resolution_m)
+                roof = read_npy_rows(work / ROOF_DISTANCE_FILENAME, a, b)
+                return np.stack([lit, roof]), uncovered_rows(coverage, a, b, cols)[np.newaxis]
+
+            fields_count = 2
+        else:
+            name = CANOPY_DISTANCE_FILENAME if job.static == "canopy" else ROOF_DISTANCE_FILENAME
+            rows, cols = npy_shape(work / name)
+
+            def produce(a: int, b: int) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.uint8]]:
+                distance = read_npy_rows(work / name, a, b)
+                return distance[np.newaxis], uncovered_rows(coverage, a, b, cols)[np.newaxis]
+
+            fields_count = 1
+        stack = _write_stack(
+            unit,
+            job,
+            rows=rows,
+            cols=cols,
+            fields_count=fields_count,
+            labels_count=1,
+            produce=produce,
         )
-        present, label, colors = (STATE_SHADE_BUILDING, "buildings (lidar)", BUILDINGS_COLORS)
-    (filename,) = job.filenames
-    (summary,) = _write(
-        job,
-        [(filename, _mask_compose(present), label, colors)],
-        continuous=distance[np.newaxis, ...],
-        categorical=_uncovered_band(directory, distance.shape)[np.newaxis, ...],
-    )
-    return RenderResult(
-        label=summary.filename,
-        files=(summary,),
-        elapsed_s=time.monotonic() - start,
-        state_s=0.0,
-    )
-
-
-def _mask_distance(
-    job: RenderJob,
-    filename: str,
-    mask_of: Callable[[npt.NDArray[np.uint8]], npt.NDArray[np.bool_]],
-    *,
-    crown: bool,
-) -> npt.NDArray[np.float32]:
-    """One of the two signed distances: read if the render left it, computed if not."""
-    if job.work_dir is not None:
-        roof, canopy = load_mask_distances(job.work_dir)
-        return canopy if crown else roof
-    with rasterio.open(Path(job.artifact_dir) / filename) as src:
-        mask = mask_of(src.read()[0])
-    return signed_distance(mask)
-
-
-def _render_relief(job: RenderJob, directory: Path, start: float) -> RenderResult:
-    """The buildings again, shaded by their own height instead of filled flat.
-
-    The flat footprint answers "is this a building", and two neighbours sharing
-    a party wall are one blob in it because a mask has no interior. This one
-    answers "what shape", out of data the sweep already reads: the DSM.
-
-    The illumination is computed **here**, on the artifact's own grid in the
-    city's projected CRS, and travels as a continuous field for the warp to
-    resample -- exactly like the signed distance beside it. Computing it after
-    the reprojection would measure slopes against a Web Mercator metre, which
-    is not one. See :mod:`shade_pipeline.relief`.
-    """
-    (filename,) = job.filenames
-    with rasterio.open(directory / DSM_FILENAME) as src:
-        surface = src.read()[0]
-        resolution_m = abs(src.transform.a)
-    fields = np.stack(
-        [
-            hillshade(surface, resolution_m, smooth_sigma_px=RELIEF_SMOOTH_SIGMA_PX),
-            _mask_distance(
-                job, LANDCOVER_FILENAME, lambda band: band == Landcover.BUILDING, crown=False
-            ),
-        ]
-    ).astype(np.float32)
-    del surface
-    (summary,) = _write(
-        job,
-        [(filename, _relief_compose(), "building relief", RELIEF_COLORS)],
-        continuous=fields,
-        categorical=_uncovered_band(directory, fields.shape[1:])[np.newaxis, ...],
-        states=RELIEF_STATES,
-    )
+        (summary,) = _write(job, plans, stack=stack, states=states)
     return RenderResult(
         label=summary.filename,
         files=(summary,),
@@ -1120,37 +1207,42 @@ def _render_instant(job: RenderJob) -> RenderResult:
 
     Nothing here decides sol/sombra. The fields go to the pyramid as they are
     and the comparison happens per tile, which is what puts the shadow edge at
-    a sub-pixel position instead of on the 1 m lattice.
+    a sub-pixel position instead of on the 1 m lattice. They are produced a
+    strip of rows at a time into a stack on disk (S8.3), so what an instant
+    holds in memory is one strip and not the city.
     """
     assert job.when is not None and job.sun is not None  # the parent validated both
     start = time.monotonic()
     directory = Path(job.artifact_dir)
-    fields = read_shade_fields(directory, job.sun, job.work_dir)
-    continuous = np.stack(
-        [fields.margin, fields.margin_noveg, fields.roof_distance, fields.canopy_distance]
-    )
-    categorical = np.stack([fields.blocker, _uncovered_band(directory, fields.blocker.shape)])
-    del fields
-    state_s = time.monotonic() - start
+    with _unit_dirs(job) as (work, unit), InstantSources(directory, job.sun) as sources:
+        cols = sources.cols
 
-    names = job.filenames
-    # Both sets in one pass: they fold the same composed state differently, and
-    # warping the city twice to do that is the whole cost of the phase.
-    files = _write(
-        job,
-        [
-            (
-                name,
-                _cast_shade_compose(kind),
-                f"shade ({kind}) {job.when.isoformat()}",
-                SHADE_COLORS,
+        def produce(a: int, b: int) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.uint8]]:
+            margin, margin_noveg, blocker = sources.fields(a, b)
+            continuous = np.stack(
+                [
+                    margin,
+                    margin_noveg,
+                    read_npy_rows(work / ROOF_DISTANCE_FILENAME, a, b),
+                    read_npy_rows(work / CANOPY_DISTANCE_FILENAME, a, b),
+                ]
             )
-            for kind, name in zip(CAST_KINDS, names, strict=True)
-        ],
-        continuous=continuous,
-        categorical=categorical,
-    )
-    urls = list(zip(CAST_KINDS, names, strict=True))
+            categorical = np.stack([blocker, uncovered_rows(sources.coverage, a, b, cols)])
+            return continuous, categorical
+
+        stack = _write_stack(
+            unit,
+            job,
+            rows=sources.rows,
+            cols=cols,
+            fields_count=4,
+            labels_count=2,
+            produce=produce,
+        )
+        state_s = time.monotonic() - start
+        # Both sets in one pass: they fold the same composed state differently,
+        # and warping the city twice to do that is the whole cost of the phase.
+        files = _write(job, _instant_plans(job), stack=stack)
 
     return RenderResult(
         label=job.label,
@@ -1159,7 +1251,7 @@ def _render_instant(job: RenderJob) -> RenderResult:
         state_s=state_s,
         when=job.when,
         sun=job.sun,
-        urls=tuple(urls),
+        urls=tuple(zip(CAST_KINDS, job.filenames, strict=True)),
     )
 
 
@@ -1226,6 +1318,7 @@ def build_tiles(
     resume: bool = False,
     progress: Callable[[str], None] | None = None,
     events: EventSink | None = None,
+    strip_rows: int | None = None,
 ) -> Path:
     """Render two cast-shade PMTiles per instant, a static canopy set, and the manifest.
 
@@ -1281,6 +1374,7 @@ def build_tiles(
         "max_zoom": max_zoom,
         "city_name": config.name,
         "attribution": tuple(metadata.attribution),
+        "strip_rows": strip_rows,
     }
 
     # Validate every instant in the parent, before a single worker exists: a
