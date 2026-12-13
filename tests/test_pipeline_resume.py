@@ -123,7 +123,7 @@ def test_resume_redoes_only_what_is_missing(rendered: Path) -> None:
     build_tiles(CUBE_CITY, rendered, [MORNING, NOON], min_zoom=MIN_ZOOM, max_zoom=MAX_ZOOM)
     tiles_dir = rendered / "tiles"
     before = _stamps(tiles_dir)
-    for path in tiles_dir.glob("shade-20260621T1300-*.pmtiles"):
+    for path in tiles_dir.glob("shade-20260621T1300*.pmtiles"):
         path.unlink()
 
     build_tiles(

@@ -222,8 +222,12 @@ def test_serial_path_warns_instead_of_failing_silently(monkeypatch: pytest.Monke
 def test_a_wide_city_stops_where_its_stacks_overflow_the_page_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Barcelona on this machine: ~13 workers before the stacks go to disk; Montilla: no cap."""
+    """Barcelona on this machine: ~10 workers before the stacks go to disk; Montilla: no cap.
+
+    It was 13 with the four-field stack; the instant by causes of fase 14
+    carries five fields and two labels (22 B a pixel instead of 18).
+    """
     monkeypatch.setattr(budget, "available_bytes", lambda: 52 * GIB)
-    assert workers_whose_stacks_stay_cached(16444, 14508) == 13
+    assert workers_whose_stacks_stay_cached(16444, 14508) == 10
     montilla = workers_whose_stacks_stay_cached(6414, 4253)
-    assert montilla is not None and montilla > 100
+    assert montilla is not None and montilla > 90

@@ -128,6 +128,99 @@ def masked_city(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return build_city(config, LocalDirectory(lidar_dir), root / "data")
 
 
+BY_CAUSE_FILENAMES = ("horizon_evergreen.tif", "horizon_deciduous.tif", "leaf_habit.tif")
+
+
+def legacy_copy(artifact_dir: Path, target: Path) -> Path:
+    """An artifact directory as it was before fase 14: no skylines by cause."""
+    shutil.copytree(artifact_dir, target)
+    for name in BY_CAUSE_FILENAMES:
+        (target / name).unlink(missing_ok=True)
+    return target
+
+
+@pytest.fixture(scope="session")
+def legacy_city(built_city: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """``built_city`` without the skylines by cause: what every city on disk is until rebuilt.
+
+    The tiles of such a directory are the two disjoint sets of schema 2, and
+    that path stays until every city is rebuilt (fase 14, step 10).
+    """
+    return legacy_copy(built_city, tmp_path_factory.mktemp("legacy_city") / "cube" / "v1")
+
+
+GROVE_DECIDUOUS_CROWN = (40.0, 48.0, 40.0, 48.0)  # x0, x1, y0, y1 in scene metres
+GROVE_EVERGREEN_CROWN = (70.0, 78.0, 60.0, 68.0)
+GROVE_BLOCK = (55.0, 65.0, 20.0, 30.0)
+
+
+def write_grove_laz(path: Path) -> None:
+    """Ground, one block and two rough crowns, one first return per cell."""
+    import numpy as np
+
+    size = synthetic.SIZE
+    row, col = np.mgrid[0:size, 0:size]
+    x = (col + 0.5).astype(np.float64).ravel()
+    y = (size - row - 0.5).astype(np.float64).ravel()
+
+    def inside(box: tuple[float, float, float, float]) -> np.ndarray:
+        x0, x1, y0, y1 = box
+        mask: np.ndarray = (x >= x0) & (x < x1) & (y >= y0) & (y < y1)
+        return mask
+
+    rng = np.random.default_rng(14)
+    crown = inside(GROVE_DECIDUOUS_CROWN) | inside(GROVE_EVERGREEN_CROWN)
+    block = inside(GROVE_BLOCK)
+    z = np.where(crown, 8.0 + rng.uniform(0, 1.5, len(x)), np.where(block, 15.0, 0.0))
+    classification = np.where(crown, 5, np.where(block, 6, 2)).astype(np.uint8)
+    origin_x, origin_y = synthetic.UTM_ORIGIN
+    laz_fixture.write_laz(path, x + origin_x, y + origin_y, z, classification)
+
+
+def grove_centre(box: tuple[float, float, float, float]) -> tuple[float, float]:
+    x0, x1, y0, y1 = box
+    return synthetic.UTM_ORIGIN[0] + (x0 + x1) / 2, synthetic.UTM_ORIGIN[1] + (y0 + y1) / 2
+
+
+def grove_config(root: Path) -> CityConfig:
+    """``CUBE_CITY`` as the grove: a plane tree and a stone pine with their inventory."""
+    from shade_core.config import LeafCalendarConfig, LeafHabitConfig
+
+    (root / "trees").mkdir(parents=True, exist_ok=True)
+    (dx, dy), (ex, ey) = grove_centre(GROVE_DECIDUOUS_CROWN), grove_centre(GROVE_EVERGREEN_CROWN)
+    (root / "trees" / "inventory.csv").write_text(
+        f"x,y,especie\n{dx},{dy},126\n{ex},{ey},108\n0,0,126\n", encoding="utf-8"
+    )
+    (root / "leaf-habit.csv").write_text(
+        "especie_id,nom_cientific,habit,reason\n"
+        "126,Platanus x acerifolia,deciduous,description\n"
+        "108,Pinus pinea,evergreen,description\n",
+        encoding="utf-8",
+    )
+    return CUBE_CITY.model_copy(
+        update={
+            "id": "grove",
+            "leaf_habit": LeafHabitConfig(
+                inventory=[str(root / "trees" / "*.csv")],
+                x_column="x",
+                y_column="y",
+                species_column="especie",
+                table=str(root / "leaf-habit.csv"),
+                calendar=LeafCalendarConfig(leaf_on="04-10", leaf_off="12-01"),
+            ),
+        }
+    )
+
+
+@pytest.fixture(scope="session")
+def grove_city(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A fase 14 city with both habits: a deciduous crown, an evergreen one and a block."""
+    root = tmp_path_factory.mktemp("grove")
+    (root / "lidar").mkdir()
+    write_grove_laz(root / "lidar" / "grove.laz")
+    return build_city(grove_config(root), LocalDirectory(root / "lidar"), root / "data")
+
+
 @pytest.fixture(scope="session")
 def routed_city(built_city: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     """``built_city`` copy with the pedestrian graph artifact built on top.

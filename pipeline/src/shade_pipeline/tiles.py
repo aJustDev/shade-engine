@@ -67,11 +67,13 @@ from rasterio.windows import Window
 from shade_core.artifacts import (
     COVERAGE_FILENAME,
     DSM_FILENAME,
+    HORIZON_EVERGREEN_FILENAME,
+    HORIZON_NOVEG_FILENAME,
     LANDCOVER_FILENAME,
     load_metadata,
 )
 from shade_core.config import Bbox, CityConfig
-from shade_core.shade import OPAQUE_CANOPY_CAVEAT, Landcover
+from shade_core.shade import OPAQUE_CANOPY_CAVEAT, Landcover, LeafHabit
 from shade_core.solar import SunPosition, sun_position
 from shade_pipeline import strips
 from shade_pipeline.area import read_area, wgs84_geometry
@@ -94,6 +96,7 @@ from shade_pipeline.progress import format_bytes, format_duration
 from shade_pipeline.relief import DEFAULT_SMOOTH_SIGMA_PX, hillshade
 from shade_pipeline.shade_raster import (
     CANOPY_DISTANCE_FILENAME,
+    CROWN_HABIT_FILENAME,
     ROOF_DISTANCE_FILENAME,
     STATE_OUTSIDE,
     STATE_SHADE_BOTH,
@@ -238,7 +241,83 @@ OUTLINE_COLOR: Final = (150, 160, 178, 255)  # slate, brighter than the relief i
 CADASTRE_COLOR: Final = (216, 158, 92, 255)  # ochre: a second opinion, told apart by hue
 
 CAST_KINDS: Final = ("building", "trees")
-"""The two disjoint cast-shade sets every instant writes, in filename order."""
+"""The two disjoint cast-shade sets every instant wrote before fase 14, in filename order."""
+
+# Fase 14: one cast-shade set per instant whose palette index says *what*
+# shades each pixel, so the client can draw any combination of the layer
+# toggles and of the leaf state of the chosen date from the same file. Eight
+# classes, ``skyline | trees << 1``, so the PNG stays at 4 bits a pixel (PIL
+# writes 4 bits for a palette of 16 entries or fewer):
+CAST_SKYLINE: Final = 1
+"""Bit 0: the skyline without trees -- buildings and terrain -- shades the pixel."""
+TREES_NONE: Final = 0
+"""No tree shades it, or the crown overhead paints it in the canopy layer."""
+TREES_ALWAYS: Final = 1
+"""Evergreen trees shade it, outside any crown: tree shade all year."""
+TREES_LEAFY: Final = 2
+"""Only deciduous trees shade it, outside any crown: tree shade when they have leaves."""
+TREES_LEAFLESS: Final = 3
+"""Under a deciduous crown, and evergreen trees shade it: with leaves the crown
+paints it, without them the evergreen cast shade shows through."""
+CAST_OUTSIDE: Final = 8
+"""A roof, or a pixel the build never computed: no claim at all, never painted.
+
+Kept apart from 0 (nothing shades it) for the same reason ``STATE_OUTSIDE`` is
+kept apart from ``STATE_SUN`` in the old sets: both are transparent, but only
+one of them says the sun reaches the ground there."""
+CAST_CLASSES: Final = (*range(8), CAST_OUTSIDE)
+"""The cast palette's vocabulary: ``skyline | trees << 1`` for every pair, then outside.
+
+Nine entries, so the PNG stays at 4 bits a pixel."""
+CAST_BLANK: Final = frozenset({0, CAST_OUTSIDE})
+"""A tile holding nothing else is skipped above the lowest zoom."""
+
+
+def cast_class_is_painted(index: int, *, skyline: bool, trees: bool, leaves: bool) -> bool:
+    """Whether a client with these toggles, on a date with or without leaves, paints a class.
+
+    The rule the viewer applies, written once here so the default palette, the
+    preview and the tests agree with it.
+    """
+    if index == CAST_OUTSIDE:
+        return False
+    tree_part = index >> 1
+    tree_shade = (
+        tree_part == TREES_ALWAYS
+        or (tree_part == TREES_LEAFY and leaves)
+        or (tree_part == TREES_LEAFLESS and not leaves)
+    )
+    return (skyline and bool(index & CAST_SKYLINE)) or (trees and tree_shade)
+
+
+CAST_COLORS: Final[dict[int, tuple[int, int, int, int]]] = {
+    index: (
+        SHADE_COLOR
+        if cast_class_is_painted(index, skyline=True, trees=True, leaves=True)
+        else (0, 0, 0, 0)
+    )
+    for index in CAST_CLASSES
+}
+"""Colours baked into the file: every toggle on, with leaves. The client
+recolours by index, so this is only what a client that does not decode sees."""
+
+CANOPY_CLASS_NONE: Final = 0
+CANOPY_CLASS_EVERGREEN: Final = 1
+CANOPY_CLASS_DECIDUOUS: Final = 2
+CANOPY_CLASS_OUTSIDE: Final = 3
+CANOPY_CLASSES: Final = (
+    CANOPY_CLASS_NONE,
+    CANOPY_CLASS_EVERGREEN,
+    CANOPY_CLASS_DECIDUOUS,
+    CANOPY_CLASS_OUTSIDE,
+)
+"""The crowns by habit, for a client to hide the deciduous ones when bare."""
+CANOPY_CLASS_COLORS: Final[dict[int, tuple[int, int, int, int]]] = {
+    CANOPY_CLASS_NONE: (0, 0, 0, 0),
+    CANOPY_CLASS_EVERGREEN: CANOPY_COLOR,
+    CANOPY_CLASS_DECIDUOUS: CANOPY_COLOR,
+    CANOPY_CLASS_OUTSIDE: (0, 0, 0, 0),
+}
 
 # The 2026 declination-ladder preset: 7 canonical dates at ~even solar
 # declination steps (-23.4 to +23.4 in ~7.8 deg rungs), each rendered hourly
@@ -526,6 +605,12 @@ class PyramidOutput:
     metadata: dict[str, object] | None = None
     states: tuple[int, ...] = PALETTE_STATES
     """The palette's vocabulary and its order; see :func:`palette_bytes`."""
+    blank_values: frozenset[int] | None = None
+    """When set, a tile is blank only if every pixel holds one of these values.
+
+    The default rule -- blank when everything is transparent in the file's own
+    colours -- is wrong for the cast set by causes: a class can be invisible in
+    the baked colours and visible to a client on a leafless date."""
 
 
 def write_pyramids(
@@ -711,7 +796,11 @@ def _warp_pyramids(
                     tileid = int(zxy_to_tileid(tile.z, tile.x, tile.y))
                     for index, output in enumerate(outputs):
                         data = output.compose(read_fields, read_labels)
-                        blank = bool(invisible[index][data].all())
+                        blank = (
+                            bool(np.isin(data, list(output.blank_values)).all())
+                            if output.blank_values is not None
+                            else bool(invisible[index][data].all())
+                        )
                         if blank and zoom > min_zoom:
                             counts[index][1] += 1
                             continue
@@ -809,6 +898,9 @@ class RenderJob:
     :func:`write_mask_distances` left, and a scratch subdirectory per unit for
     its stack. `build_tiles` fills it in, once per render; None makes the unit
     make its own, distances included, which is what a direct caller gets."""
+    by_cause: bool = False
+    """The artifacts have the skylines by cause (fase 14): one cast set per
+    instant with the causes in its palette, and crowns by habit."""
     strip_rows: int | None = None
     """Rows per strip of the stack; None is :func:`strips.strip_rows`'s default.
 
@@ -831,7 +923,18 @@ class RenderJob:
         """
         if self.static is not None:
             return (STATIC_FILENAMES[self.static],)
+        if self.by_cause:
+            return (f"shade-{self.label}.pmtiles",)
         return tuple(f"shade-{self.label}-{kind}.pmtiles" for kind in CAST_KINDS)
+
+    @property
+    def urls(self) -> tuple[tuple[str, str], ...]:
+        """(manifest key, filename) of an instant's archives."""
+        if self.static is not None:
+            return ()
+        if self.by_cause:
+            return (("cast", self.filenames[0]),)
+        return tuple(zip(CAST_KINDS, self.filenames, strict=True))
 
     def is_rendered(self) -> bool:
         """True when every archive of this unit exists under its final name."""
@@ -907,7 +1010,7 @@ def _reused_result(job: RenderJob) -> RenderResult:
         state_s=0.0,
         when=job.when,
         sun=job.sun,
-        urls=() if job.static is not None else tuple(zip(CAST_KINDS, names, strict=True)),
+        urls=job.urls,
         reused=True,
     )
 
@@ -967,6 +1070,7 @@ Plan = tuple[
 
 def _outputs(job: RenderJob, plans: Sequence[Plan], states: tuple[int, ...]) -> list[PyramidOutput]:
     """The pyramids a unit writes, from its plans; shared with the tests' reference path."""
+    blank_values = CAST_BLANK if states == CAST_CLASSES else None
     return [
         PyramidOutput(
             path=job.tiles_dir / filename,
@@ -977,14 +1081,19 @@ def _outputs(job: RenderJob, plans: Sequence[Plan], states: tuple[int, ...]) -> 
                 "attribution": " / ".join(job.attribution),
             },
             states=states,
+            blank_values=blank_values,
         )
         for filename, compose, label, colors in plans
     ]
 
 
 def _instant_plans(job: RenderJob) -> list[Plan]:
-    """An instant's two disjoint cast-shade sets, folded from one composed state."""
+    """An instant's cast shade: one set by causes, or the two disjoint sets of before."""
     assert job.when is not None
+    if job.by_cause:
+        (name,) = job.filenames
+        label = f"shade (causes) {job.when.isoformat()}"
+        return [(name, _cast_cause_compose(), label, CAST_COLORS)]
     return [
         (name, _cast_shade_compose(kind), f"shade ({kind}) {job.when.isoformat()}", SHADE_COLORS)
         for kind, name in zip(CAST_KINDS, job.filenames, strict=True)
@@ -1018,6 +1127,9 @@ def _static_plan(job: RenderJob) -> tuple[list[Plan], tuple[int, ...]]:
     (filename,) = job.filenames
     if job.static == "relief":
         return [(filename, _relief_compose(), "building relief", RELIEF_COLORS)], RELIEF_STATES
+    if job.static == "canopy" and job.by_cause:
+        compose = _canopy_cause_compose()
+        return [(filename, compose, "tree canopy", CANOPY_CLASS_COLORS)], CANOPY_CLASSES
     if job.static == "canopy":
         compose = _mask_compose(STATE_SHADE_VEGETATION)
         return [(filename, compose, "tree canopy", CANOPY_COLORS)], PALETTE_STATES
@@ -1184,22 +1296,29 @@ def _render_static(job: RenderJob) -> RenderResult:
                 return np.stack([lit, roof]), uncovered_rows(coverage, a, b, cols)[np.newaxis]
 
             fields_count = 2
+            labels_count = 1
         else:
             name = CANOPY_DISTANCE_FILENAME if job.static == "canopy" else ROOF_DISTANCE_FILENAME
             rows, cols = npy_shape(work / name)
+            with_habit = job.static == "canopy" and job.by_cause
 
             def produce(a: int, b: int) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.uint8]]:
                 distance = read_npy_rows(work / name, a, b)
-                return distance[np.newaxis], uncovered_rows(coverage, a, b, cols)[np.newaxis]
+                uncovered = uncovered_rows(coverage, a, b, cols)
+                if with_habit:
+                    habit = _crown_habit_rows(work, a, b, cols)
+                    return distance[np.newaxis], np.stack([uncovered, habit])
+                return distance[np.newaxis], uncovered[np.newaxis]
 
             fields_count = 1
+            labels_count = 2 if with_habit else 1
         stack = _write_stack(
             unit,
             job,
             rows=rows,
             cols=cols,
             fields_count=fields_count,
-            labels_count=1,
+            labels_count=labels_count,
             produce=produce,
         )
         (summary,) = _write(job, plans, stack=stack, states=states)
@@ -1230,6 +1349,89 @@ def _relief_compose() -> Callable[
         tone = np.digitize(illumination, RELIEF_EDGES).astype(np.uint8) + np.uint8(1)
         inside = (distance > 0.0) & np.isfinite(illumination) & (labels[0] == 0)
         state: TileState = np.where(inside, tone, np.uint8(RELIEF_NONE)).astype(np.uint8)
+        return state
+
+    return compose
+
+
+def _crown_habit_rows(work: Path, start: int, stop: int, cols: int) -> npt.NDArray[np.uint8]:
+    """The nearest crown's habit for rows ``start:stop``; all unknown if it was not written."""
+    path = work / CROWN_HABIT_FILENAME
+    if not path.exists():
+        return np.zeros((stop - start, cols), dtype=np.uint8)
+    rows: npt.NDArray[np.uint8] = read_npy_rows(path, start, stop).astype(np.uint8)
+    return rows
+
+
+def _crowns(
+    canopy_distance: npt.NDArray[np.float32], crown_habit: npt.NDArray[np.uint8]
+) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
+    """(under an evergreen crown, under a deciduous crown) on the tile grid.
+
+    Deciduous only where the habit says so: a crown with no recorded habit is
+    the declared default, evergreen, as in the point engine.
+    """
+    under = canopy_distance > 0.0
+    deciduous = under & (crown_habit == LeafHabit.DECIDUOUS)
+    return under & ~deciduous, deciduous
+
+
+def _cast_cause_compose() -> Callable[
+    [npt.NDArray[np.float32] | None, npt.NDArray[np.uint8] | None], TileState
+]:
+    """One tile of the cast set by causes: ``skyline | trees << 1`` per pixel.
+
+    Every margin is thresholded on the tile's own grid, as the old sets did,
+    so each cause keeps its sub-pixel edge. The tree part follows the rule
+    that the canopy layer paints what lies under a crown that has leaves:
+
+    - under an evergreen crown: nothing (the crown is always there);
+    - under a deciduous crown: :data:`TREES_LEAFLESS` if evergreen trees shade
+      it, so it shows when the crown is bare, else nothing;
+    - outside the crowns: :data:`TREES_ALWAYS` if evergreen trees shade it,
+      :data:`TREES_LEAFY` if only deciduous ones do.
+
+    Roofs and what was never computed are :data:`CAST_OUTSIDE`.
+    """
+
+    def compose(
+        fields: npt.NDArray[np.float32] | None, labels: npt.NDArray[np.uint8] | None
+    ) -> TileState:
+        assert fields is not None and labels is not None
+        margin_noveg, margin_evergreen, margin_deciduous, roof_distance, canopy_distance = fields
+        uncovered, crown_habit = labels
+        evergreen = margin_evergreen > 0.0
+        deciduous = margin_deciduous > 0.0
+        crown_evergreen, crown_deciduous = _crowns(canopy_distance, crown_habit)
+        outside_crowns = ~(crown_evergreen | crown_deciduous)
+        trees = np.zeros(evergreen.shape, dtype=np.uint8)
+        trees[outside_crowns & deciduous] = TREES_LEAFY
+        trees[outside_crowns & evergreen] = TREES_ALWAYS
+        trees[crown_deciduous & evergreen] = TREES_LEAFLESS
+        state: TileState = ((margin_noveg > 0.0).astype(np.uint8) | (trees << 1)).astype(np.uint8)
+        # NaN marks what the warp filled beyond the raster.
+        state[(roof_distance > 0.0) | np.isnan(margin_noveg) | (uncovered != 0)] = CAST_OUTSIDE
+        return state
+
+    return compose
+
+
+def _canopy_cause_compose() -> Callable[
+    [npt.NDArray[np.float32] | None, npt.NDArray[np.uint8] | None], TileState
+]:
+    """One tile of the crowns by habit: evergreen, deciduous, or nothing."""
+
+    def compose(
+        fields: npt.NDArray[np.float32] | None, labels: npt.NDArray[np.uint8] | None
+    ) -> TileState:
+        assert fields is not None and labels is not None
+        distance = fields[0]
+        uncovered, crown_habit = labels
+        crown_evergreen, crown_deciduous = _crowns(distance, crown_habit)
+        state: TileState = np.zeros(distance.shape, dtype=np.uint8)
+        state[crown_evergreen] = CANOPY_CLASS_EVERGREEN
+        state[crown_deciduous] = CANOPY_CLASS_DECIDUOUS
+        state[np.isnan(distance) | (uncovered != 0)] = CANOPY_CLASS_OUTSIDE
         return state
 
     return compose
@@ -1296,6 +1498,19 @@ def _render_instant(job: RenderJob) -> RenderResult:
     with _unit_dirs(job) as (work, unit), InstantSources(directory, job.sun) as sources:
         cols = sources.cols
 
+        def produce_causes(a: int, b: int) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.uint8]]:
+            continuous = np.stack(
+                [
+                    *sources.cause_fields(a, b),
+                    read_npy_rows(work / ROOF_DISTANCE_FILENAME, a, b),
+                    read_npy_rows(work / CANOPY_DISTANCE_FILENAME, a, b),
+                ]
+            )
+            categorical = np.stack(
+                [uncovered_rows(sources.coverage, a, b, cols), _crown_habit_rows(work, a, b, cols)]
+            )
+            return continuous, categorical
+
         def produce(a: int, b: int) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.uint8]]:
             margin, margin_noveg, blocker = sources.fields(a, b)
             continuous = np.stack(
@@ -1314,14 +1529,19 @@ def _render_instant(job: RenderJob) -> RenderResult:
             job,
             rows=sources.rows,
             cols=cols,
-            fields_count=4,
+            fields_count=5 if job.by_cause else 4,
             labels_count=2,
-            produce=produce,
+            produce=produce_causes if job.by_cause else produce,
         )
         state_s = time.monotonic() - start
         # Both sets in one pass: they fold the same composed state differently,
         # and warping the city twice to do that is the whole cost of the phase.
-        files = _write(job, _instant_plans(job), stack=stack)
+        files = _write(
+            job,
+            _instant_plans(job),
+            stack=stack,
+            states=CAST_CLASSES if job.by_cause else PALETTE_STATES,
+        )
 
     return RenderResult(
         label=job.label,
@@ -1330,7 +1550,7 @@ def _render_instant(job: RenderJob) -> RenderResult:
         state_s=state_s,
         when=job.when,
         sun=job.sun,
-        urls=tuple(zip(CAST_KINDS, job.filenames, strict=True)),
+        urls=job.urls,
     )
 
 
@@ -1443,6 +1663,10 @@ def build_tiles(
     ordered = sorted(instants)
     tiles_dir = Path(artifact_dir) / TILES_DIRNAME
     tiles_dir.mkdir(parents=True, exist_ok=True)
+    by_cause = all(
+        (Path(artifact_dir) / name).exists()
+        for name in (HORIZON_NOVEG_FILENAME, HORIZON_EVERGREEN_FILENAME)
+    )
     common = {
         "artifact_dir": Path(artifact_dir),
         "tiles_dir": tiles_dir,
@@ -1454,6 +1678,7 @@ def build_tiles(
         "city_name": config.name,
         "attribution": tuple(metadata.attribution),
         "strip_rows": strip_rows,
+        "by_cause": by_cause,
     }
 
     # Validate every instant in the parent, before a single worker exists: a
@@ -1635,8 +1860,9 @@ def build_tiles(
     for item, moment, position in rendered:
         # urls.vegetation points a schema-2 client's toggle at the static
         # canopy, and url is the legacy alias of the building set. The ?v=
-        # lands here because the parent is the one holding the version.
-        urls = {"vegetation": canopy_url}
+        # lands here because the parent is the one holding the version. A
+        # schema-3 manifest carries only the cast set by causes.
+        urls = {} if by_cause else {"vegetation": canopy_url}
         urls.update({kind: f"{name}?v={version}" for kind, name in item.urls})
         offset = f"{moment:%z}"
         entries.append(
@@ -1646,7 +1872,7 @@ def build_tiles(
                 "time": f"{moment:%H:%M}",
                 "at": moment.replace(tzinfo=None).isoformat(timespec="minutes"),
                 "utc_offset": f"{offset[:3]}:{offset[3:]}",
-                "url": urls["building"],
+                **({} if by_cause else {"url": urls["building"]}),
                 "urls": urls,
                 "sun": {
                     "azimuth_deg": round(position.azimuth_deg, 2),
@@ -1656,7 +1882,7 @@ def build_tiles(
         )
 
     manifest: dict[str, object] = {
-        "schema_version": 2,
+        "schema_version": 3 if by_cause else 2,
         "city": config.id,
         "name": config.name,
         "timezone": config.timezone,
@@ -1705,6 +1931,7 @@ def build_tiles(
             else {}
         ),
         "ladder": declination_ladder(),
+        **(_cause_manifest_entries(config) if by_cause else {}),
         # Present exactly when the file is. The key is a promise the client
         # believes: given it, the viewer declares a PMTiles source and, when
         # that source 404s, draws black rather than falling back to OSM. Written
@@ -1728,7 +1955,8 @@ def build_tiles(
     elapsed = time.monotonic() - build_start
     echo(
         f"tiles done in {format_duration(elapsed)} "
-        f"({len(ordered)} instants, {2 * len(ordered) + 2} pmtiles, "
+        f"({len(ordered)} instants, "
+        f"{(1 if by_cause else 2) * len(ordered) + len(STATIC_FILENAMES)} pmtiles, "
         f"{format_bytes(total_bytes)}, {total_written} tiles written, "
         f"{total_skipped} skipped" + (f", {len(reused)} units reused" if reused else "") + ")"
     )
@@ -1755,6 +1983,46 @@ def build_tiles(
         modelled_rss_b=per_worker,
     )
     return tiles_dir
+
+
+def _cause_manifest_entries(config: CityConfig) -> dict[str, object]:
+    """What a schema-3 client needs to colour the sets by causes.
+
+    The class tables say what every palette index means, so the client does
+    not have to know the bit layout; the calendar says when the deciduous
+    trees have leaves. A city with no inventory has no deciduous tree and no
+    calendar to declare: the key is left out and the client treats every date
+    as leafy, which changes nothing there.
+    """
+    trees = {
+        TREES_NONE: "none",
+        TREES_ALWAYS: "always",
+        TREES_LEAFY: "with_leaves",
+        TREES_LEAFLESS: "without_leaves",
+    }
+    entries: dict[str, object] = {
+        "cast_classes": [
+            *(
+                {
+                    "index": index,
+                    "skyline": bool(index & CAST_SKYLINE),
+                    "trees": trees[index >> 1],
+                }
+                for index in range(8)
+            ),
+            {"index": CAST_OUTSIDE, "skyline": False, "trees": "none", "outside": True},
+        ],
+        "canopy_classes": [
+            {"index": CANOPY_CLASS_NONE, "crown": None},
+            {"index": CANOPY_CLASS_EVERGREEN, "crown": "evergreen"},
+            {"index": CANOPY_CLASS_DECIDUOUS, "crown": "deciduous"},
+            {"index": CANOPY_CLASS_OUTSIDE, "crown": None, "outside": True},
+        ],
+    }
+    if config.leaf_habit is not None:
+        calendar = config.leaf_habit.calendar
+        entries["leaf_calendar"] = {"leaf_on": calendar.leaf_on, "leaf_off": calendar.leaf_off}
+    return entries
 
 
 def _hex(color: tuple[int, int, int, int]) -> str:

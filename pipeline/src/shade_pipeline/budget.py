@@ -293,9 +293,12 @@ def estimate_state_raster_bytes(rows: int, cols: int) -> int:
     return rows * cols + STATE_RASTER_STRIP_BYTES_PER_PIXEL * strip_px + STATE_RASTER_BASE_BYTES
 
 
-STACK_DISK_BYTES_PER_PIXEL: Final = 4 * 4 + 2
-"""Disk one render unit's stack takes, per city pixel: four float32 fields and
-two uint8 labels (the instant, the largest unit). ~4.3 GB in Barcelona.
+STACK_DISK_BYTES_PER_PIXEL: Final = 5 * 4 + 2
+"""Disk one render unit's stack takes, per city pixel: five float32 fields and
+two uint8 labels (an instant by causes, the largest unit since fase 14: the
+margins without trees, of the evergreen and of the deciduous, the roof and the
+crown distances, and the uncovered and nearest-crown-habit labels). ~5.2 GB in
+Barcelona; an instant of artifacts from before fase 14 takes 18.
 """
 
 

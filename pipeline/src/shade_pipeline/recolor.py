@@ -43,13 +43,18 @@ from shade_pipeline.shade_raster import (
 from shade_pipeline.tiles import (
     BASEMAP_FILENAME,
     BUILDINGS_TILES_FILENAME,
+    CANOPY_CLASS_DECIDUOUS,
+    CANOPY_CLASS_EVERGREEN,
+    CANOPY_CLASSES,
     CANOPY_TILES_FILENAME,
+    CAST_CLASSES,
     MANIFEST_FILENAME,
     PALETTE_STATES,
     RELIEF_NONE,
     RELIEF_STATES,
     RELIEF_TILES_FILENAME,
     TILES_DIRNAME,
+    cast_class_is_painted,
     palette_bytes,
 )
 
@@ -266,14 +271,35 @@ class RecolorReport:
     destination: Path
 
 
-def _colors_for(filename: str, palette: Palette) -> tuple[Mapping[int, RGBA], Sequence[int]] | None:
+def _colors_for(
+    filename: str, palette: Palette, by_cause: bool = False
+) -> tuple[Mapping[int, RGBA], Sequence[int]] | None:
     """Which palette a file gets and in which order, or None if it is not ours.
 
     The order travels with the colours because it *is* the format: the byte in
     every pixel is a position in that tuple, so recolouring with a different one
     would silently repaint every tile wrong. The relief is the first file with
-    a vocabulary of its own.
+    a vocabulary of its own; the sets by causes of a schema-3 tree (fase 14)
+    have theirs, recoloured with the same rule the client applies with every
+    toggle on and leaves on the trees. A client that decodes the indices sets
+    its own colours anyway.
     """
+    if by_cause and filename.startswith("shade-"):
+        shade = palette.shade[STATE_SHADE_BUILDING]
+        return {
+            index: (
+                shade
+                if cast_class_is_painted(index, skyline=True, trees=True, leaves=True)
+                else _TRANSPARENT
+            )
+            for index in CAST_CLASSES
+        }, CAST_CLASSES
+    if by_cause and filename == CANOPY_TILES_FILENAME:
+        canopy = palette.canopy[STATE_SHADE_VEGETATION]
+        crowns = (CANOPY_CLASS_EVERGREEN, CANOPY_CLASS_DECIDUOUS)
+        return {
+            index: (canopy if index in crowns else _TRANSPARENT) for index in CANOPY_CLASSES
+        }, CANOPY_CLASSES
     if filename.startswith("shade-"):
         return palette.shade, PALETTE_STATES
     if filename == CANOPY_TILES_FILENAME:
@@ -309,11 +335,16 @@ def recolor_city(
     archives = 0
     tiles = 0
     copied: list[str] = []
+    manifest_path = source_dir / MANIFEST_FILENAME
+    by_cause = (
+        manifest_path.exists()
+        and json.loads(manifest_path.read_text(encoding="utf-8")).get("schema_version") == 3
+    )
 
     for path in sorted(source_dir.iterdir()):
         if not path.is_file():
             continue
-        recipe = _colors_for(path.name, palette)
+        recipe = _colors_for(path.name, palette, by_cause)
         if recipe is not None:
             colors, states = recipe
             tiles += recolor_archive(path, destination_dir / path.name, colors, states)

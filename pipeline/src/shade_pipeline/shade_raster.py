@@ -132,6 +132,15 @@ def signed_distance(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.float32]:
 
 ROOF_DISTANCE_FILENAME: Final = "roof_distance.npy"
 CANOPY_DISTANCE_FILENAME: Final = "canopy_distance.npy"
+CROWN_HABIT_FILENAME: Final = "crown_habit.npy"
+"""The leaf habit of the nearest crown pixel, for every pixel (fase 14).
+
+Inside a crown it is the crown's own habit; outside, the habit of the crown
+the pixel is nearest to. Defined everywhere on purpose: the tiles threshold
+the crown's distance *after* resampling, so a tile pixel can fall inside a
+crown whose nearest source pixel is just outside it, and that pixel still has
+to know which crown it belongs to. Without this a deciduous crown would keep a
+thin evergreen ring in winter."""
 
 
 def write_mask_distances(artifact_dir: str | Path, work_dir: str | Path) -> None:
@@ -162,7 +171,15 @@ def write_mask_distances(artifact_dir: str | Path, work_dir: str | Path) -> None
     del roof
     with block_cache_env(), rasterio.open(directory / CANOPY_FILENAME) as src:
         canopy = src.read()[0] != 0
-    np.save(work / CANOPY_DISTANCE_FILENAME, signed_distance_by_strips(canopy))
+    habit_path = directory / LEAF_HABIT_FILENAME
+    if not habit_path.exists():
+        np.save(work / CANOPY_DISTANCE_FILENAME, signed_distance_by_strips(canopy))
+        return
+    with block_cache_env(), rasterio.open(habit_path) as src:
+        habit = src.read()[0]
+    distance, crown_habit = signed_distance_and_nearest(canopy, habit)
+    np.save(work / CANOPY_DISTANCE_FILENAME, distance)
+    np.save(work / CROWN_HABIT_FILENAME, crown_habit)
 
 
 def signed_distance_by_strips(
@@ -185,6 +202,33 @@ def signed_distance_by_strips(
     float32, as :func:`signed_distance` does. A test holds the two against
     each other on non-square masks.
     """
+    distance, _ = _signed_distance(mask, strip_rows, None)
+    return distance
+
+
+def signed_distance_and_nearest(
+    mask: npt.NDArray[np.bool_],
+    values: npt.NDArray[np.uint8],
+    strip_rows: int | None = None,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.uint8]]:
+    """:func:`signed_distance_by_strips`, plus ``values`` at the nearest pixel of the mask.
+
+    The second feature transform -- of the outside, towards the mask -- names
+    for every pixel its nearest pixel inside the mask (itself, when it is
+    inside), so carrying a value along costs one gather per strip and no
+    other transform. Used for the habit of the nearest crown
+    (:data:`CROWN_HABIT_FILENAME`).
+    """
+    distance, nearest = _signed_distance(mask, strip_rows, values)
+    assert nearest is not None
+    return distance, nearest
+
+
+def _signed_distance(
+    mask: npt.NDArray[np.bool_],
+    strip_rows: int | None,
+    values: npt.NDArray[np.uint8] | None,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.uint8] | None]:
     rows, cols = mask.shape
     height = strip_rows or strips.strip_rows(rows, cols)
     distance = np.empty((rows, cols), dtype=np.float32)
@@ -193,9 +237,12 @@ def signed_distance_by_strips(
         distance[start:stop] = _feature_distance_rows(feature, start, stop)
     del feature
     feature = ndimage.distance_transform_edt(~mask, return_distances=False, return_indices=True)
+    nearest = None if values is None else np.empty((rows, cols), dtype=np.uint8)
     for start, stop in strips.strip_spans(rows, height):
         distance[start:stop] -= _feature_distance_rows(feature, start, stop)
-    return distance
+        if nearest is not None and values is not None:
+            nearest[start:stop] = values[feature[0, start:stop], feature[1, start:stop]]
+    return distance, nearest
 
 
 def _feature_distance_rows(
@@ -506,6 +553,33 @@ class InstantSources:
             holds = (margin > 0.0) & (blocker != Landcover.VEGETATION)
             margin_noveg = np.where(holds, np.float32(1.0), np.float32(-1.0)).astype(np.float32)
         return margin, margin_noveg, blocker
+
+    def cause_fields(
+        self, start: int, stop: int
+    ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+        """(margin without trees, margin of the evergreen, margin of the deciduous) for rows.
+
+        Each skyline minus the sun's elevation, positive where it shades, for
+        the tiles to resample and threshold one by one. With no deciduous cube
+        the third is the margin of an open sky: minus the elevation.
+        """
+        assert self._noveg is not None and self._evergreen is not None
+        elevation = np.float32(self._elevation_deg)
+
+        def margin(dataset: rasterio.DatasetReader) -> npt.NDArray[np.float32]:
+            lower_q, upper_q = self._flanks(dataset, start, stop)
+            field: npt.NDArray[np.float32] = (
+                self._interpolate(lower_q, upper_q) - elevation
+            ).astype(np.float32)
+            return field
+
+        noveg, evergreen = margin(self._noveg), margin(self._evergreen)
+        deciduous = (
+            margin(self._deciduous)
+            if self._deciduous is not None
+            else np.full_like(evergreen, -elevation)
+        )
+        return noveg, evergreen, deciduous
 
     def _below(
         self, dataset: rasterio.DatasetReader, start: int, stop: int

@@ -33,7 +33,13 @@ from shade_pipeline.shade_raster import (
     signed_distance,
     write_mask_distances,
 )
-from shade_pipeline.tiles import MANIFEST_FILENAME, bounds_wgs84, build_tiles
+from shade_pipeline.tiles import (
+    CAST_OUTSIDE,
+    CAST_SKYLINE,
+    MANIFEST_FILENAME,
+    bounds_wgs84,
+    build_tiles,
+)
 
 WINTER_NOON = datetime(2026, 12, 21, 13, 20, tzinfo=ZoneInfo("Europe/Madrid"))
 
@@ -129,11 +135,12 @@ def test_the_deep_zoom_boundary_leaves_the_metre_lattice(rendered: Path) -> None
     """
     tiles_dir = build_tiles(CUBE_CITY, rendered, [WINTER_NOON], min_zoom=17, max_zoom=19)
     manifest = json.loads((tiles_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    url = str(manifest["instants"][0]["urls"]["building"]).split("?")[0]
+    url = str(manifest["instants"][0]["urls"]["cast"]).split("?")[0]
     lon, lat = manifest["center_wgs84"]
 
     states = _tile_states(tiles_dir, url, lon, lat, 19)
-    shade = states != 0  # palette index 0 is STATE_SUN
+    # Bit 0 of a class is the skyline without trees: the building's shade.
+    shade = ((states & CAST_SKYLINE) != 0) & (states != CAST_OUTSIDE)
     assert shade.any(), "the fixture should cast building shade at this instant"
 
     # Column at which shade starts, per row, over the rows that have any.
@@ -149,7 +156,7 @@ def test_a_roof_still_punches_a_hole_at_every_zoom(rendered: Path) -> None:
     """The roof clip survives the move to per-tile composition."""
     tiles_dir = build_tiles(CUBE_CITY, rendered, [WINTER_NOON], min_zoom=17, max_zoom=19)
     manifest = json.loads((tiles_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    url = str(manifest["instants"][0]["urls"]["building"]).split("?")[0]
+    url = str(manifest["instants"][0]["urls"]["cast"]).split("?")[0]
 
     with rasterio.open(rendered / artifacts.LANDCOVER_FILENAME) as src:
         roof = src.read()[0] == Landcover.BUILDING
@@ -166,5 +173,5 @@ def test_a_roof_still_punches_a_hole_at_every_zoom(rendered: Path) -> None:
         mx, my = Transformer.from_crs(CUBE_CITY.crs, "EPSG:3857", always_xy=True).transform(x, y)
         px = int((mx - bounds.left) / (bounds.right - bounds.left) * states.shape[1])
         py = int((bounds.top - my) / (bounds.top - bounds.bottom) * states.shape[0])
-        # Palette index 4 is STATE_OUTSIDE, which is what a roof becomes.
-        assert states[py, px] == 4, f"roof interior should be clipped at z{zoom}"
+        # A roof becomes the outside class: no claim at all.
+        assert states[py, px] == CAST_OUTSIDE, f"roof interior should be clipped at z{zoom}"

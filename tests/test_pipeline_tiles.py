@@ -48,6 +48,7 @@ from shade_pipeline.grid import transform_from_bbox
 from shade_pipeline.relief import hillshade
 from shade_pipeline.shade_raster import (
     CANOPY_DISTANCE_FILENAME,
+    CROWN_HABIT_FILENAME,
     ROOF_DISTANCE_FILENAME,
     STATE_OUTSIDE,
     STATE_SHADE_BOTH,
@@ -55,10 +56,12 @@ from shade_pipeline.shade_raster import (
     STATE_SHADE_OTHER,
     STATE_SHADE_VEGETATION,
     STATE_SUN,
+    InstantSources,
     compute_state_raster,
     compute_state_rasters,
     read_shade_fields,
     signed_distance,
+    signed_distance_and_nearest,
     write_mask_distances,
 )
 from shade_pipeline.tiles import (
@@ -67,6 +70,8 @@ from shade_pipeline.tiles import (
     BUILDINGS_TILES_FILENAME,
     CANOPY_COLORS,
     CANOPY_TILES_FILENAME,
+    CAST_CLASSES,
+    CAST_OUTSIDE,
     LADDER_PRESET_2026,
     MANIFEST_FILENAME,
     OUTLINES_FILENAME,
@@ -169,6 +174,15 @@ def _rgba_at(reader: Reader, crs: str, x: float, y: float, zoom: int) -> tuple[i
     pixel = image.convert("RGBA").getpixel((px, py))
     assert isinstance(pixel, tuple) and len(pixel) == 4
     return (pixel[0], pixel[1], pixel[2], pixel[3])
+
+
+def _index_at(reader: Reader, crs: str, x: float, y: float, zoom: int) -> int:
+    """The raw palette index, which is the class itself in the sets by causes."""
+    image, px, py = _decode_tile(reader, crs, x, y, zoom)
+    assert image.mode == "P"
+    index = image.getpixel((px, py))
+    assert isinstance(index, int)
+    return index
 
 
 def _state_at(reader: Reader, crs: str, x: float, y: float, zoom: int) -> int:
@@ -322,13 +336,15 @@ def test_state_raster_canopy_inside_building_shade_is_both(
 
 
 def test_shade_that_holds_without_trees_goes_to_the_building_set(
-    built_city: Path, tmp_path: Path
+    legacy_city: Path, tmp_path: Path
 ) -> None:
     """A BOTH pixel paints in the building set and stays out of the trees set.
 
     That is the whole point of the split: unchecking trees must not erase
-    shade the buildings cast anyway.
+    shade the buildings cast anyway. The two sets of schema 2, as an artifact
+    from before fase 14 still renders them.
     """
+    built_city = legacy_city
     sun = sun_position(CORDOBA_LAT, CORDOBA_LON, WINTER_NOON)
     row, col = _shaded_by_building(built_city, sun)
     target = tmp_path / "city"
@@ -381,8 +397,8 @@ def test_the_relief_is_rendered_and_announced(built_city: Path, tmp_path: Path) 
 
     assert (tiles_dir / RELIEF_TILES_FILENAME).exists()
     assert str(manifest["relief_url"]).startswith(RELIEF_TILES_FILENAME)
-    # Additive, like every field before it.
-    assert manifest["schema_version"] == 2
+    # Additive, like every field before it; the fixture is a fase 14 artifact.
+    assert manifest["schema_version"] == 3
 
 
 def test_the_vector_outlines_are_written_and_announced(built_city: Path, tmp_path: Path) -> None:
@@ -408,7 +424,7 @@ def test_the_vector_outlines_are_written_and_announced(built_city: Path, tmp_pat
     # advertised and 404: the viewer believes these keys.
     assert "cadastre_url" not in manifest
     assert not (tiles_dir / CADASTRE_FILENAME).exists()
-    assert manifest["schema_version"] == 2
+    assert manifest["schema_version"] == 3
 
 
 def test_the_cadastre_layer_brings_its_attribution_with_it(
@@ -608,9 +624,10 @@ def test_the_manifest_promises_a_basemap_only_when_there_is_one(
     assert manifest["basemap_url"] == BASEMAP_FILENAME
 
 
-def test_build_tiles_manifest(built_city: Path, tmp_path: Path) -> None:
+def test_build_tiles_manifest(legacy_city: Path, tmp_path: Path) -> None:
+    """The schema-2 manifest, as an artifact from before fase 14 still gets it."""
     target = tmp_path / "city"
-    shutil.copytree(built_city, target)
+    shutil.copytree(legacy_city, target)
     tiles_dir = build_tiles(CUBE_CITY, target, [SUMMER_NOON, WINTER_NOON], min_zoom=14, max_zoom=16)
     manifest = json.loads((tiles_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
 
@@ -696,12 +713,12 @@ def test_tiles_paint_nothing_outside_the_computation_area(
     manifest = json.loads((tiles_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
     assert manifest["coverage"]["type"] in {"Polygon", "MultiPolygon"}
 
-    with open(tiles_dir / str(manifest["instants"][0]["urls"]["building"]).split("?")[0], "rb") as (
+    with open(tiles_dir / str(manifest["instants"][0]["urls"]["cast"]).split("?")[0], "rb") as (
         handle
     ):
         reader = Reader(MmapSource(handle))
-        assert _state_at(reader, metadata.crs, *outside, 18) == STATE_OUTSIDE
-        assert _state_at(reader, metadata.crs, *inside, 18) != STATE_OUTSIDE
+        assert _index_at(reader, metadata.crs, *outside, 18) == CAST_OUTSIDE
+        assert _index_at(reader, metadata.crs, *inside, 18) != CAST_OUTSIDE
     # The static sets carry the same hole: they are drawn from rasters that
     # cover the whole bbox and know nothing about the area on their own.
     with open(tiles_dir / str(manifest["buildings_url"]).split("?")[0], "rb") as handle:
@@ -709,10 +726,10 @@ def test_tiles_paint_nothing_outside_the_computation_area(
         assert _state_at(reader, metadata.crs, *outside, 18) == STATE_OUTSIDE
 
 
-def test_roof_mask_and_canopy_split(built_city: Path, tmp_path: Path) -> None:
+def test_roof_mask_and_canopy_split(legacy_city: Path, tmp_path: Path) -> None:
     """Roofs are OUTSIDE in the shade set; canopy pixels live in the static set only."""
     target = tmp_path / "city"
-    shutil.copytree(built_city, target)
+    shutil.copytree(legacy_city, target)
     # Plant a 3x3 canopy patch far from the cube (sunlit at the golden
     # instants), directly in canopy.tif: the split must follow the file.
     with rasterio.open(target / artifacts.CANOPY_FILENAME) as src:
@@ -865,6 +882,7 @@ def _job(
     strip_rows: int | None = None,
     when: datetime | None = None,
     static: str | None = None,
+    by_cause: bool = False,
 ) -> RenderJob:
     """A render job over ``target``, built as ``build_tiles`` builds them."""
     metadata = artifacts.load_metadata(target)
@@ -887,6 +905,7 @@ def _job(
         static=static,
         work_dir=work_dir,
         strip_rows=strip_rows,
+        by_cause=by_cause,
     )
 
 
@@ -904,7 +923,20 @@ def _render_whole(job: RenderJob) -> None:
     shape = roof.shape
     uncovered = np.zeros(shape, np.uint8) if covered is None else (~covered).astype(np.uint8)
     states: tuple[int, ...]
-    if job.static is None:
+    crown_habit = None
+    if job.by_cause:
+        with rasterio.open(target / artifacts.CANOPY_FILENAME) as src:
+            canopy_mask = src.read()[0] != 0
+        with rasterio.open(target / artifacts.LEAF_HABIT_FILENAME) as src:
+            canopy_distance, crown_habit = signed_distance_and_nearest(canopy_mask, src.read()[0])
+    if job.static is None and job.by_cause:
+        assert job.sun is not None and crown_habit is not None
+        with InstantSources(target, job.sun) as sources:
+            margins = sources.cause_fields(0, sources.rows)
+        continuous = np.stack([*margins, roof, canopy_distance])
+        categorical = np.stack([uncovered, crown_habit])
+        plans, states = _instant_plans(job), CAST_CLASSES
+    elif job.static is None:
         assert job.sun is not None
         fields = read_shade_fields(target, job.sun)
         continuous = np.stack(
@@ -921,6 +953,9 @@ def _render_whole(job: RenderJob) -> None:
                 resolution_m = abs(src.transform.a)
             lit = hillshade(surface, resolution_m, smooth_sigma_px=RELIEF_SMOOTH_SIGMA_PX)
             continuous = np.stack([lit, roof]).astype(np.float32)
+        elif job.static == "canopy" and crown_habit is not None:
+            continuous = canopy_distance[np.newaxis]
+            categorical = np.stack([uncovered, crown_habit])
         elif job.static == "canopy":
             with rasterio.open(target / artifacts.CANOPY_FILENAME) as src:
                 continuous = signed_distance(src.read()[0] != 0)[np.newaxis]
@@ -939,21 +974,33 @@ def _render_whole(job: RenderJob) -> None:
 
 
 def _units(
-    target: Path, tiles_dir: Path, work_dir: Path | None = None, strip_rows: int | None = None
+    target: Path,
+    tiles_dir: Path,
+    work_dir: Path | None = None,
+    strip_rows: int | None = None,
+    by_cause: bool = False,
 ) -> list[RenderJob]:
     """The instant and the three static sets of one render."""
-    jobs = [_job(target, tiles_dir, when=WINTER_NOON, work_dir=work_dir, strip_rows=strip_rows)]
+    common = {"work_dir": work_dir, "strip_rows": strip_rows, "by_cause": by_cause}
+    jobs = [_job(target, tiles_dir, when=WINTER_NOON, **common)]  # type: ignore[arg-type]
     jobs += [
-        _job(target, tiles_dir, static=name, work_dir=work_dir, strip_rows=strip_rows)
+        _job(target, tiles_dir, static=name, **common)  # type: ignore[arg-type]
         for name in STATIC_FILENAMES
     ]
     return jobs
 
 
 @pytest.mark.parametrize("strip_rows", [1, 7, 64, None])
-@pytest.mark.parametrize("city", ["built_city", "masked_city"])
+@pytest.mark.parametrize(
+    ("city", "by_cause"),
+    [("legacy_city", False), ("masked_city", False), ("built_city", True), ("grove_city", True)],
+)
 def test_strips_render_the_same_bytes(
-    city: str, strip_rows: int | None, request: pytest.FixtureRequest, tmp_path: Path
+    city: str,
+    by_cause: bool,
+    strip_rows: int | None,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
 ) -> None:
     """S8.3's contract: by strips of any height, the same archives as whole.
 
@@ -973,13 +1020,13 @@ def test_strips_render_the_same_bytes(
     strips_dir, whole_dir = tmp_path / "strips", tmp_path / "whole"
     strips_dir.mkdir()
     whole_dir.mkdir()
-    for job in _units(target, strips_dir, work_dir=work, strip_rows=strip_rows):
+    for job in _units(target, strips_dir, work_dir=work, strip_rows=strip_rows, by_cause=by_cause):
         render_unit(job)
-    for job in _units(target, whole_dir):
+    for job in _units(target, whole_dir, by_cause=by_cause):
         _render_whole(job)
 
     rendered = _pyramids(strips_dir)
-    assert len(rendered) == 2 + len(STATIC_FILENAMES)
+    assert len(rendered) == (1 if by_cause else 2) + len(STATIC_FILENAMES)
     assert rendered == _pyramids(whole_dir)
 
 
@@ -1009,6 +1056,7 @@ def test_a_unit_leaves_only_the_distances_in_the_work_dir(built_city: Path, tmp_
         render_unit(job)
     assert sorted(path.name for path in work.iterdir()) == [
         CANOPY_DISTANCE_FILENAME,
+        CROWN_HABIT_FILENAME,
         ROOF_DISTANCE_FILENAME,
     ]
 
@@ -1140,15 +1188,13 @@ def test_cli_tiles_smoke(built_city: Path, tmp_path: Path) -> None:
         ],
     )
     assert result.exit_code == 0, result.output
-    assert "shade-20261221T1320-building.pmtiles" in result.output
-    assert "shade-20261221T1320-trees.pmtiles" in result.output
+    assert "shade-20261221T1320.pmtiles" in result.output
     assert CANOPY_TILES_FILENAME in result.output
     assert "state raster in" in result.output
     assert "tiles done in" in result.output
     assert "tiles written to" in result.output
     tiles_dir = output_root / "cube" / "v1" / "tiles"
-    assert (tiles_dir / "shade-20261221T1320-building.pmtiles").exists()
-    assert (tiles_dir / "shade-20261221T1320-trees.pmtiles").exists()
+    assert (tiles_dir / "shade-20261221T1320.pmtiles").exists()
     assert (tiles_dir / CANOPY_TILES_FILENAME).exists()
     assert (tiles_dir / MANIFEST_FILENAME).exists()
 
