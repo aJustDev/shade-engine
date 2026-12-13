@@ -37,7 +37,14 @@ import numpy.typing as npt
 from fastapi import APIRouter, HTTPException, Query, Response
 
 from shade_api.registry import CityRuntime
-from shade_api.routes import _AT_DESCRIPTION, Registry, _locate, resolve_at
+from shade_api.routes import (
+    _AT_DESCRIPTION,
+    Leaves,
+    Registry,
+    _locate,
+    resolve_at,
+    resolve_leaves,
+)
 from shade_api.routing import EdgePoint, EdgeSpan, RouteGraph, RouteLeg, RouteSegment
 from shade_api.schemas import (
     RouteAlternativeOut,
@@ -220,6 +227,7 @@ def shaded_route(
     from_: Annotated[str, Query(alias="from", description="Origin as 'lat,lon', WGS84")],
     to: Annotated[str, Query(description="Destination as 'lat,lon', WGS84")],
     at: Annotated[datetime | None, Query(description=_AT_DESCRIPTION)] = None,
+    leaves: Leaves = None,
     alpha: Annotated[
         float,
         Query(
@@ -279,11 +287,12 @@ def shaded_route(
     dst = _snap(graph, to_x, to_y, "destination")
 
     when = resolve_at(at, runtime.tz)
+    with_leaves = resolve_leaves(runtime, leaves, when.date())
     sun = sun_position(from_lat, from_lon, when)
     edge_len = graph.artifact.edge_len.astype(np.float64)
     if sun.is_up:
-        fractions = graph.fractions_at(when)
-        veg_fractions = graph.veg_fractions_at(when)
+        fractions = graph.fractions_at(when, with_leaves)
+        veg_fractions = graph.veg_fractions_at(when, with_leaves)
         status = "ok"
     else:
         fractions = np.zeros(len(edge_len), dtype=np.float32)
@@ -330,6 +339,7 @@ def shaded_route(
         status=status,
         alpha=alpha,
         beta=beta,
+        leaves=with_leaves,
         sun=SunOut(
             azimuth_deg=round(sun.azimuth_deg, 2), elevation_deg=round(sun.elevation_deg, 2)
         ),

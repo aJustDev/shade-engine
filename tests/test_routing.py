@@ -1,5 +1,6 @@
 """Route engine unit tests: CSR build, snap, fractions, A*, assembly."""
 
+from dataclasses import replace
 from datetime import datetime
 
 import networkx as nx
@@ -604,3 +605,22 @@ def test_fractions_resolve_other_years_and_leap_day() -> None:
     assert graph.fractions_at(datetime.fromisoformat("2028-02-29T11:00"))[0] == pytest.approx(
         128 / 255
     )
+
+
+def test_the_route_picks_the_leafless_matrices_without_leaves() -> None:
+    """21 September and 21 March share columns; the leaves pick the matrix (fase 14)."""
+    nodes: list[Node] = [(0.0, 0.0), (100.0, 0.0)]
+    artifact = _artifact(nodes, [(0, 1, None)], [[0] * 3], veg=[[255] * 3])
+    bare = replace(
+        artifact,
+        fractions_leafless=np.full_like(artifact.fractions, 255),
+        veg_fractions_leafless=np.zeros_like(artifact.veg_fractions),
+    )
+    graph = RouteGraph.build(bare)
+    when = datetime.fromisoformat("2026-07-01T11:00")
+    assert graph.fractions_at(when)[0] == 0.0
+    assert graph.fractions_at(when, leaves=False)[0] == 1.0
+    assert graph.veg_fractions_at(when, leaves=False)[0] == 0.0
+    # A graph without them answers leafy whatever is asked.
+    plain = RouteGraph.build(artifact)
+    assert plain.fractions_at(when, leaves=False)[0] == 0.0

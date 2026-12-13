@@ -17,6 +17,7 @@ import synthetic
 from conftest import CUBE_CITY
 from shade_core.routegraph import (
     GRAPH_DIRNAME,
+    GRAPH_META_FILENAME,
     OSM_ATTRIBUTION,
     ROUTE_GRAPH_SCHEMA_VERSION,
     RouteGraphArtifact,
@@ -426,3 +427,55 @@ def test_cli_graph_e2e(built_city: Path, tmp_path: Path, monkeypatch: pytest.Mon
     assert "graph artifact written" in result.output
     stored = load_route_graph(output_root / "cube" / "v1")
     assert stored.meta.samples > 0
+
+
+def test_the_leafless_matrices_round_trip(tmp_path: Path) -> None:
+    """Fase 14: a city with deciduous trees keeps its fractions with them bare too."""
+    arrays = extract_graph_arrays(graph_fixture.cube_walk_graph(), CRS)
+    rng = np.random.default_rng(14)
+    shape = (len(arrays.edge_len), 83)
+    leafy = (
+        rng.integers(0, 128, size=shape, dtype=np.uint8),
+        rng.integers(0, 128, size=shape, dtype=np.uint8),
+    )
+    bare = (
+        rng.integers(0, 128, size=shape, dtype=np.uint8),
+        rng.integers(0, 128, size=shape, dtype=np.uint8),
+    )
+    write_route_graph(tmp_path, arrays, *leafy, _meta_for(arrays, samples=1), bare)
+
+    stored = load_route_graph(tmp_path)
+    assert stored.fractions_leafless is not None and stored.veg_fractions_leafless is not None
+    assert np.array_equal(stored.fractions_leafless, bare[0])
+    assert np.array_equal(stored.veg_fractions_leafless, bare[1])
+
+
+def test_a_graph_from_before_fase_14_still_loads(tmp_path: Path) -> None:
+    """Schema 2 had no leafless matrices: it loads, all leafy, until the city is rebuilt."""
+    _write_zero_graph(tmp_path)
+    meta_path = tmp_path / GRAPH_DIRNAME / GRAPH_META_FILENAME
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["schema_version"] = 2
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    stored = load_route_graph(tmp_path)
+    assert stored.meta.schema_version == 2
+    assert stored.fractions_leafless is None
+
+
+def test_the_graph_keeps_both_leaf_states_only_with_deciduous_trees(
+    grove_city: Path, built_city: Path, tmp_path: Path
+) -> None:
+    grove = tmp_path / "grove" / "v1"
+    shutil.copytree(grove_city, grove)
+    build_graph(
+        CUBE_CITY.model_copy(update={"id": "grove"}), grove, graph_fixture.SyntheticWalkSource()
+    )
+    stored = load_route_graph(grove)
+    assert stored.fractions_leafless is not None
+    assert stored.fractions_leafless.shape == stored.fractions.shape
+
+    cube = tmp_path / "cube" / "v1"
+    shutil.copytree(built_city, cube)
+    build_graph(CUBE_CITY, cube, graph_fixture.SyntheticWalkSource())
+    assert load_route_graph(cube).fractions_leafless is None, "no deciduous tree, no copy"

@@ -265,18 +265,26 @@ class RouteGraph:
                 return rung
         raise ValueError(f"no ladder rung covers {iso}")
 
-    def fractions_at(self, when: datetime) -> npt.NDArray[np.float32]:
-        """Per-edge sun fraction (0..1) at a local instant."""
-        return self._interpolate_columns(self.artifact.fractions, when)
+    def fractions_at(self, when: datetime, leaves: bool = True) -> npt.NDArray[np.float32]:
+        """Per-edge sun fraction (0..1) at a local instant.
 
-    def veg_fractions_at(self, when: datetime) -> npt.NDArray[np.float32]:
+        ``leaves`` picks the matrices with the deciduous trees bare when the
+        graph has them (fase 14); a graph without them is all leafy.
+        """
+        bare = self.artifact.fractions_leafless
+        matrix = bare if not leaves and bare is not None else self.artifact.fractions
+        return self._interpolate_columns(matrix, when)
+
+    def veg_fractions_at(self, when: datetime, leaves: bool = True) -> npt.NDArray[np.float32]:
         """Per-edge fraction under tree canopy (0..1) at a local instant.
 
         Same resolution as :meth:`fractions_at` over the other stored
         matrix. Sun and canopy are disjoint, so what is left,
         ``1 - sun - vegetation``, is shade cast by buildings or terrain.
         """
-        return self._interpolate_columns(self.artifact.veg_fractions, when)
+        bare = self.artifact.veg_fractions_leafless
+        matrix = bare if not leaves and bare is not None else self.artifact.veg_fractions
+        return self._interpolate_columns(matrix, when)
 
     def _interpolate_columns(
         self, matrix: npt.NDArray[np.uint8], when: datetime

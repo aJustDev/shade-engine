@@ -41,9 +41,16 @@ GRAPH_FILENAME: Final = "graph.npz"
 FRACTIONS_FILENAME: Final = "fractions.npz"
 FRACTIONS_SUN_KEY: Final = "sun_fraction"
 FRACTIONS_VEG_KEY: Final = "veg_shade_fraction"
+FRACTIONS_SUN_LEAFLESS_KEY: Final = "sun_fraction_leafless"
+FRACTIONS_VEG_LEAFLESS_KEY: Final = "veg_shade_fraction_leafless"
 GRAPH_META_FILENAME: Final = "graph.json"
-ROUTE_GRAPH_SCHEMA_VERSION: Final = 2
-"""2: fractions.npz carries the vegetation-shade matrix beside the sun one."""
+ROUTE_GRAPH_SCHEMA_VERSION: Final = 3
+"""2: fractions.npz carries the vegetation-shade matrix beside the sun one.
+
+3: and, for a city with deciduous trees, the same two matrices with them bare
+(fase 14). Without deciduous trees the leafless ones would be copies, and they
+are left out; a schema-2 graph still loads, all leafy."""
+READABLE_GRAPH_SCHEMAS: Final = (2, 3)
 OSM_ATTRIBUTION: Final = "(c) OpenStreetMap contributors (ODbL)"
 
 
@@ -99,6 +106,10 @@ class RouteGraphArtifact:
     fractions: npt.NDArray[np.uint8]
     veg_fractions: npt.NDArray[np.uint8]
     meta: RouteGraphMeta
+    fractions_leafless: npt.NDArray[np.uint8] | None = None
+    """The sun fractions with the deciduous trees bare; None when they would
+    be the leafy ones (no deciduous tree, or a graph from before fase 14)."""
+    veg_fractions_leafless: npt.NDArray[np.uint8] | None = None
 
 
 def load_route_graph(artifact_dir: str | Path) -> RouteGraphArtifact:
@@ -117,12 +128,12 @@ def load_route_graph(artifact_dir: str | Path) -> RouteGraphArtifact:
             "run `shade-engine graph <city>` and redeploy the artifact"
         )
     meta = RouteGraphMeta.model_validate(json.loads(meta_path.read_text(encoding="utf-8")))
-    if meta.schema_version != ROUTE_GRAPH_SCHEMA_VERSION:
+    if meta.schema_version not in READABLE_GRAPH_SCHEMAS:
         raise ValueError(
             f"unsupported graph schema_version {meta.schema_version} "
-            f"(this build reads {ROUTE_GRAPH_SCHEMA_VERSION})"
+            f"(this build reads {', '.join(map(str, READABLE_GRAPH_SCHEMAS))})"
         )
-    sun, vegetation = _load_fractions(directory)
+    sun, vegetation, sun_leafless, vegetation_leafless = _load_fractions(directory)
     with np.load(directory / GRAPH_FILENAME) as data:
         artifact = RouteGraphArtifact(
             node_x=data["node_x"],
@@ -136,13 +147,22 @@ def load_route_graph(artifact_dir: str | Path) -> RouteGraphArtifact:
             fractions=sun,
             veg_fractions=vegetation,
             meta=meta,
+            fractions_leafless=sun_leafless,
+            veg_fractions_leafless=vegetation_leafless,
         )
     _check_coherence(artifact)
     return artifact
 
 
-def _load_fractions(directory: Path) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]:
-    """The two per-edge matrices: fraction in the sun, fraction under canopy."""
+def _load_fractions(
+    directory: Path,
+) -> tuple[
+    npt.NDArray[np.uint8],
+    npt.NDArray[np.uint8],
+    npt.NDArray[np.uint8] | None,
+    npt.NDArray[np.uint8] | None,
+]:
+    """The per-edge matrices: in the sun, under trees, and both again with them bare."""
     with np.load(directory / FRACTIONS_FILENAME) as data:
         sun: npt.NDArray[np.uint8] = data["sun_fraction"]
         if FRACTIONS_VEG_KEY not in data:
@@ -151,7 +171,12 @@ def _load_fractions(directory: Path) -> tuple[npt.NDArray[np.uint8], npt.NDArray
                 "rebuild with `shade-engine graph <city>`"
             )
         vegetation: npt.NDArray[np.uint8] = data[FRACTIONS_VEG_KEY]
-    return sun, vegetation
+        leafless = [
+            data.get(key) for key in (FRACTIONS_SUN_LEAFLESS_KEY, FRACTIONS_VEG_LEAFLESS_KEY)
+        ]
+    if (leafless[0] is None) != (leafless[1] is None):
+        raise ValueError(f"{directory / FRACTIONS_FILENAME}: one leafless matrix without the other")
+    return sun, vegetation, leafless[0], leafless[1]
 
 
 def _check_coherence(artifact: RouteGraphArtifact) -> None:
@@ -218,5 +243,13 @@ def _check_coherence(artifact: RouteGraphArtifact) -> None:
     # Sun and canopy are disjoint states of the same samples, so the two
     # fractions cannot sum past 1. Each uint8 rounds by up to half a step,
     # hence the 256 (not 255) ceiling on the quantized sum.
-    if int((artifact.fractions.astype(np.int32) + artifact.veg_fractions).max()) > 256:
-        raise ValueError("graph artifact: sun and vegetation fractions sum above 1")
+    pairs = [(artifact.fractions, artifact.veg_fractions, "")]
+    if artifact.fractions_leafless is not None and artifact.veg_fractions_leafless is not None:
+        pairs.append((artifact.fractions_leafless, artifact.veg_fractions_leafless, " (leafless)"))
+    for sun, vegetation, label in pairs:
+        if sun.shape != artifact.fractions.shape or vegetation.shape != artifact.fractions.shape:
+            raise ValueError(f"graph artifact: fraction shapes disagree{label}")
+        if sun.dtype != np.uint8 or vegetation.dtype != np.uint8:
+            raise ValueError(f"graph artifact: fractions must be uint8{label}")
+        if int((sun.astype(np.int32) + vegetation).max()) > 256:
+            raise ValueError(f"graph artifact: sun and vegetation fractions sum above 1{label}")

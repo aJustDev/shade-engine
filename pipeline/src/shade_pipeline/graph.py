@@ -38,10 +38,12 @@ import rasterio.transform
 from affine import Affine
 from pyproj import Transformer
 
-from shade_core.artifacts import load_coverage, load_metadata
+from shade_core.artifacts import HORIZON_DECIDUOUS_FILENAME, load_coverage, load_metadata
 from shade_core.config import Bbox, CityConfig
 from shade_core.routegraph import (
     FRACTIONS_FILENAME,
+    FRACTIONS_SUN_LEAFLESS_KEY,
+    FRACTIONS_VEG_LEAFLESS_KEY,
     GRAPH_DIRNAME,
     GRAPH_FILENAME,
     GRAPH_META_FILENAME,
@@ -61,7 +63,7 @@ from shade_pipeline.shade_raster import (
     STATE_SHADE_BOTH,
     STATE_SHADE_VEGETATION,
     STATE_SUN,
-    compute_state_raster,
+    compute_state_rasters,
 )
 from shade_pipeline.tiles import (
     LADDER_PRESET_2026,
@@ -363,6 +365,7 @@ def write_route_graph(
     fractions: npt.NDArray[np.uint8],
     veg_fractions: npt.NDArray[np.uint8],
     meta: RouteGraphMeta,
+    leafless: tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]] | None = None,
 ) -> Path:
     """Write the three graph files, then read them back and compare.
 
@@ -385,11 +388,14 @@ def write_route_graph(
     )
     # Key names must match the loader's constants; the readback below is
     # what catches any drift.
-    np.savez(
-        directory / FRACTIONS_FILENAME,
-        sun_fraction=fractions,
-        veg_shade_fraction=veg_fractions,
-    )
+    matrices: dict[str, npt.NDArray[np.uint8]] = {
+        "sun_fraction": fractions,
+        "veg_shade_fraction": veg_fractions,
+    }
+    if leafless is not None:
+        matrices[FRACTIONS_SUN_LEAFLESS_KEY] = leafless[0]
+        matrices[FRACTIONS_VEG_LEAFLESS_KEY] = leafless[1]
+    np.savez(directory / FRACTIONS_FILENAME, **matrices)  # type: ignore[arg-type]
     (directory / GRAPH_META_FILENAME).write_text(
         meta.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )
@@ -412,6 +418,17 @@ def write_route_graph(
         raise ValueError("fractions: readback mismatch after graph write")
     if not np.array_equal(stored.veg_fractions, veg_fractions):
         raise ValueError("veg fractions: readback mismatch after graph write")
+    stored_leafless = (
+        None
+        if stored.fractions_leafless is None or stored.veg_fractions_leafless is None
+        else (stored.fractions_leafless, stored.veg_fractions_leafless)
+    )
+    if (stored_leafless is None) != (leafless is None) or (
+        stored_leafless is not None
+        and leafless is not None
+        and not all(np.array_equal(a, b) for a, b in zip(stored_leafless, leafless, strict=True))
+    ):
+        raise ValueError("leafless fractions: readback mismatch after graph write")
     if stored.meta != meta:
         raise ValueError("graph.json: readback mismatch after graph write")
     return directory
@@ -480,14 +497,25 @@ def build_graph(
     center_lat = (bounds[1] + bounds[3]) / 2.0
     fractions = np.empty((n_edges, len(instants)), dtype=np.uint8)
     veg_fractions = np.empty((n_edges, len(instants)), dtype=np.uint8)
+    # With deciduous trees the graph keeps both leaf states (fase 14): the
+    # route of 21 September uses 21 March's sun but has leaves. One read of
+    # the cubes per instant gives both.
+    deciduous = (Path(artifact_dir) / HORIZON_DECIDUOUS_FILENAME).exists()
+    leafless = (np.empty_like(fractions), np.empty_like(veg_fractions)) if deciduous else None
     for index, when in enumerate(instants):
         sun = sun_position(center_lat, center_lon, when)
-        state = compute_state_raster(artifact_dir, sun)
+        leafy_state, leafless_state = compute_state_rasters(artifact_dir, sun)
         sunny, vegetation = edge_state_fractions(
-            sample_x, sample_y, sample_edge, n_edges, state, transform
+            sample_x, sample_y, sample_edge, n_edges, leafy_state, transform
         )
         fractions[:, index] = np.rint(sunny * 255.0).astype(np.uint8)
         veg_fractions[:, index] = np.rint(vegetation * 255.0).astype(np.uint8)
+        if leafless is not None:
+            sunny, vegetation = edge_state_fractions(
+                sample_x, sample_y, sample_edge, n_edges, leafless_state, transform
+            )
+            leafless[0][:, index] = np.rint(sunny * 255.0).astype(np.uint8)
+            leafless[1][:, index] = np.rint(vegetation * 255.0).astype(np.uint8)
         echo(f"sun fractions [{index + 1}/{len(instants)}] {when:%Y-%m-%d %H:%M}")
 
     meta = RouteGraphMeta(
@@ -503,6 +531,6 @@ def build_graph(
         ladder=graph_ladder(hours),
         attribution=[OSM_ATTRIBUTION],
     )
-    directory = write_route_graph(artifact_dir, arrays, fractions, veg_fractions, meta)
+    directory = write_route_graph(artifact_dir, arrays, fractions, veg_fractions, meta, leafless)
     echo(f"graph artifact written to {directory} in {format_duration(time.monotonic() - start)}")
     return directory

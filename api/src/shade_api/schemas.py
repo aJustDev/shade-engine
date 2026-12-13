@@ -253,6 +253,13 @@ class ShadedRouteOut(BaseModel):
     city: str
     at: datetime = Field(description="The instant answered for, in the city's timezone")
     status: str = Field(description="'ok', or 'night' (no sun: both routes are the shortest)")
+    leaves: bool = Field(
+        default=True,
+        description=(
+            "Whether the route assumed deciduous trees in leaf: the leaves "
+            "parameter, or the city's leaf calendar for the date"
+        ),
+    )
     alpha: float = Field(
         description=(
             "Detour appetite used: an edge fully in the sun costs (1 + alpha) times its length"
