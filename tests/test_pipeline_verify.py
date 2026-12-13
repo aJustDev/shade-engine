@@ -28,6 +28,7 @@ CHECK_NAMES = [
     "layout",
     "horizon-blocker invariant",
     "horizon-noveg invariant",
+    "horizon by habit",
     "elevation sanity",
     "class values",
 ]
@@ -93,6 +94,7 @@ def test_verify_catches_a_leak_outside_the_area(masked_city: Path, tmp_path: Pat
         artifacts.HORIZON_FILENAME,
         artifacts.HORIZON_NOVEG_FILENAME,
         artifacts.BLOCKER_CLASS_FILENAME,
+        artifacts.HORIZON_EVERGREEN_FILENAME,
     ):
         with rasterio.open(artifact_dir / name) as src:
             data, transform, crs = src.read(), src.transform, src.crs
@@ -180,20 +182,26 @@ def test_verify_catches_zeroed_horizon_tail(built_city: Path, tmp_path: Path) ->
 
     results = verify_artifacts(artifact_dir)
     failing = {result.name for result in results if not result.passed}
-    # Both cross-cube invariants catch it: the classes disagree with the zeroed
-    # angles, and a vegetation-free horizon standing above a zeroed full one is
-    # impossible.
-    assert failing == {"horizon-blocker invariant", "horizon-noveg invariant"}
+    # Every cross-cube invariant catches it: the classes disagree with the
+    # zeroed angles, a vegetation-free horizon standing above a zeroed full one
+    # is impossible, and the full one is no longer the maximum of the three.
+    assert failing == {
+        "horizon-blocker invariant",
+        "horizon-noveg invariant",
+        "horizon by habit",
+    }
     with pytest.raises(VerificationError, match="horizon-blocker"):
         ensure_verified(artifact_dir)
 
 
 def test_verify_catches_zeroed_noveg_tail(built_city: Path, tmp_path: Path) -> None:
-    """A cube the blocker classes cannot police: only the noveg check sees it.
+    """A cube the blocker classes cannot police: the noveg check and the habit one see it.
 
     Zeroing angles *downward* passes "never above the full horizon" -- what
     gives it away is that a sector a building blocks must read the same in
-    both cubes, and zero is not that.
+    both cubes, and zero is not that. Since fase 14 the full horizon also has
+    to be the maximum of the cubes by obstacle, and with no vegetation here
+    that maximum is the zeroed one.
     """
     artifact_dir = tmp_path / "cube"
     shutil.copytree(built_city, artifact_dir)
@@ -201,7 +209,7 @@ def test_verify_catches_zeroed_noveg_tail(built_city: Path, tmp_path: Path) -> N
 
     results = verify_artifacts(artifact_dir)
     failing = {result.name for result in results if not result.passed}
-    assert failing == {"horizon-noveg invariant"}
+    assert failing == {"horizon-noveg invariant", "horizon by habit"}
     with pytest.raises(VerificationError, match="blocked by a building"):
         ensure_verified(artifact_dir)
 
@@ -257,3 +265,17 @@ def test_build_fails_on_unverifiable_artifacts() -> None:
     """
     with pytest.raises(VerificationError, match="metadata"):
         ensure_verified(Path("/nonexistent/artifacts"))
+
+
+def test_verify_catches_a_habit_on_a_roof(built_city: Path, tmp_path: Path) -> None:
+    artifact_dir = tmp_path / "cube"
+    shutil.copytree(built_city, artifact_dir)
+    with rasterio.open(artifact_dir / artifacts.LANDCOVER_FILENAME) as src:
+        landcover = src.read(1)
+    with rasterio.open(artifact_dir / artifacts.LEAF_HABIT_FILENAME) as src:
+        habit, transform, crs, tags = src.read(1), src.transform, str(src.crs), src.tags()
+    roof = np.argwhere(landcover == 2)[0]
+    habit[roof[0], roof[1]] = 1
+    write_cog(artifact_dir / artifacts.LEAF_HABIT_FILENAME, habit, transform, crs, tags=tags)
+    with pytest.raises(VerificationError, match="leaf habit but no vegetation"):
+        ensure_verified(artifact_dir)

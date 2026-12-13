@@ -44,6 +44,12 @@ HORIZON_NOVEG_FILENAME: Final = "horizon_noveg.tif"
 BLOCKER_CLASS_FILENAME: Final = "blocker_class.tif"
 COVERAGE_FILENAME: Final = "coverage.tif"
 TREE_INVENTORY_FILENAME: Final = "tree_inventory.tif"
+HORIZON_EVERGREEN_FILENAME: Final = "horizon_evergreen.tif"
+"""The horizon of the evergreen tree columns alone (fase 14)."""
+HORIZON_DECIDUOUS_FILENAME: Final = "horizon_deciduous.tif"
+"""The horizon of the deciduous tree columns alone; absent when there are none."""
+LEAF_HABIT_FILENAME: Final = "leaf_habit.tif"
+"""The :class:`~shade_core.shade.LeafHabit` of every vegetation cell (fase 14)."""
 METADATA_FILENAME: Final = "metadata.json"
 
 
@@ -130,6 +136,33 @@ class TreeInventoryBuildParams(BaseModel):
     judged_px: int
 
 
+class LeafHabitBuildParams(BaseModel):
+    """Where the leaf habit of the vegetation came from, and how much was guessed.
+
+    Every build since fase 14 carries it: a city without an inventory is all
+    evergreen by declaration, and says so here (``source`` None). The
+    checksums pin the inputs that live outside git: the inventory CSVs sit in
+    ``data/``, and the table is versioned but can be edited by hand.
+    """
+
+    source: list[str] | None
+    """The inventory files read, or None when the city declares none."""
+    source_sha256: dict[str, str] = {}
+    table: str | None = None
+    table_sha256: str | None = None
+    radius_m: float | None = None
+    default: str
+    trees: int = 0
+    """Inventoried trees inside the padded window with a resolved habit."""
+    trees_unresolved: int = 0
+    cells_by_nearest_tree: int = 0
+    cells_by_patch: int = 0
+    cells_by_default: int = 0
+    cells_evergreen: int = 0
+    cells_deciduous: int = 0
+    """Vegetation cells of the padded window by rule and by habit."""
+
+
 class ArtifactInput(BaseModel):
     """One source file that fed the build."""
 
@@ -201,6 +234,7 @@ class BuildMetadata(BaseModel):
     declutter: DeclutterBuildParams | None = None
     coverage: CoverageBuildParams | None = None
     tree_inventory: TreeInventoryBuildParams | None = None
+    leaf_habit: LeafHabitBuildParams | None = None
     no_blocker_value: int
     software: dict[str, str]
     inputs: list[ArtifactInput]

@@ -29,6 +29,12 @@ artifacts agree with *themselves*, and a LiDAR classifier that calls an awning
 a tree keeps them perfectly consistent while it does it. ``tree corroboration``
 holds the canopy mask against the city's published tree inventory, the only
 statement in the whole build that does not come from the LiDAR.
+
+Since fase 14 the horizons by leaf habit add the strongest invariant of all:
+the full horizon is the maximum of the vegetation-free, evergreen and
+deciduous ones, **exactly**, sector by sector (see
+``shade_pipeline.horizon.SweptCubes``). A band lost in any of the four cubes
+breaks it on every pixel that band touches.
 """
 
 from collections.abc import Callable
@@ -46,15 +52,18 @@ from shade_core.artifacts import (
     COVERAGE_FILENAME,
     DSM_FILENAME,
     DTM_FILENAME,
+    HORIZON_DECIDUOUS_FILENAME,
+    HORIZON_EVERGREEN_FILENAME,
     HORIZON_FILENAME,
     HORIZON_NOVEG_FILENAME,
     LANDCOVER_FILENAME,
+    LEAF_HABIT_FILENAME,
     METADATA_FILENAME,
     TREE_INVENTORY_FILENAME,
     BuildMetadata,
     load_metadata,
 )
-from shade_core.shade import Landcover
+from shade_core.shade import Landcover, LeafHabit
 from shade_pipeline.grid import grid_shape, transform_from_bbox
 from shade_pipeline.trees import ZONE_DENSE, ZONE_NEAR, ZONE_NONE, corroborated_area
 
@@ -90,6 +99,13 @@ Legitimate only inside the quantization dead band (true angle below ~0.176
 deg), which flat rural sectors can populate; corruption scores far higher.
 Tunable if a real city proves the default too tight.
 """
+
+_ANGLE_CUBES: Final = (
+    HORIZON_NOVEG_FILENAME,
+    HORIZON_EVERGREEN_FILENAME,
+    HORIZON_DECIDUOUS_FILENAME,
+)
+"""The optional angle cubes beside ``horizon.tif``, checked when present."""
 
 ARTIFACT_FILENAMES: Final = (
     DSM_FILENAME,
@@ -143,10 +159,12 @@ def _check_layout(directory: Path, metadata: BuildMetadata) -> CheckResult:
         HORIZON_FILENAME: (metadata.horizon.sectors, "uint8"),
         BLOCKER_CLASS_FILENAME: (metadata.horizon.sectors, "uint8"),
     }
-    if (directory / HORIZON_NOVEG_FILENAME).exists():
-        expected[HORIZON_NOVEG_FILENAME] = (metadata.horizon.sectors, "uint8")
-    if (directory / TREE_INVENTORY_FILENAME).exists():
-        expected[TREE_INVENTORY_FILENAME] = (1, "uint8")
+    for cube in (HORIZON_NOVEG_FILENAME, HORIZON_EVERGREEN_FILENAME, HORIZON_DECIDUOUS_FILENAME):
+        if (directory / cube).exists():
+            expected[cube] = (metadata.horizon.sectors, "uint8")
+    for single in (TREE_INVENTORY_FILENAME, LEAF_HABIT_FILENAME):
+        if (directory / single).exists():
+            expected[single] = (1, "uint8")
     problems: list[str] = []
     for name, (bands, dtype) in expected.items():
         with rasterio.open(directory / name) as src:
@@ -160,10 +178,7 @@ def _check_layout(directory: Path, metadata: BuildMetadata) -> CheckResult:
                 problems.append(f"{name}: transform mismatch")
             if src.crs != crs:
                 problems.append(f"{name}: crs {src.crs} != {crs}")
-            if (
-                name in (HORIZON_FILENAME, HORIZON_NOVEG_FILENAME)
-                and "angle_max_deg" not in src.tags()
-            ):
+            if name in (*_ANGLE_CUBES, HORIZON_FILENAME) and "angle_max_deg" not in src.tags():
                 problems.append(f"{name}: missing angle_max_deg tag")
     return CheckResult("layout", "; ".join(problems) or None)
 
@@ -260,7 +275,7 @@ def _check_coverage(directory: Path, metadata: BuildMetadata, window_size: int) 
     leaked_angle = 0
     leaked_class = 0
     covered = 0
-    has_noveg = (directory / HORIZON_NOVEG_FILENAME).exists()
+    extra_cubes = [name for name in _ANGLE_CUBES if (directory / name).exists()]
     with (
         rasterio.open(directory / COVERAGE_FILENAME) as coverage,
         rasterio.open(directory / HORIZON_FILENAME) as horizon,
@@ -272,7 +287,7 @@ def _check_coverage(directory: Path, metadata: BuildMetadata, window_size: int) 
                 f"{COVERAGE_FILENAME} is {coverage.height}x{coverage.width}, "
                 f"expected {rows}x{cols}",
             )
-        noveg = rasterio.open(directory / HORIZON_NOVEG_FILENAME) if has_noveg else None
+        others = [rasterio.open(directory / name) for name in extra_cubes]
         try:
             for window in _windows(rows, cols, window_size):
                 outside = coverage.read(1, window=window) == 0
@@ -282,15 +297,15 @@ def _check_coverage(directory: Path, metadata: BuildMetadata, window_size: int) 
                 # One count per pixel, not per cube: a leak usually shows in
                 # both horizons at once and a doubled number reads as two bugs.
                 leak = horizon.read(window=window)[:, outside].any(axis=0)
-                if noveg is not None:
-                    leak |= noveg.read(window=window)[:, outside].any(axis=0)
+                for other in others:
+                    leak |= other.read(window=window)[:, outside].any(axis=0)
                 leaked_angle += int(leak.sum())
                 leaked_class += int(
                     (blocker.read(window=window)[:, outside] != no_blocker).any(axis=0).sum()
                 )
         finally:
-            if noveg is not None:
-                noveg.close()
+            for other in others:
+                other.close()
 
     problems: list[str] = []
     if covered == 0:
@@ -305,6 +320,62 @@ def _check_coverage(directory: Path, metadata: BuildMetadata, window_size: int) 
             f"{COVERAGE_FILENAME} has {covered}"
         )
     return CheckResult("coverage", "; ".join(problems) or None)
+
+
+def _check_horizon_by_habit(
+    directory: Path, metadata: BuildMetadata, window_size: int
+) -> CheckResult:
+    """The full horizon is the maximum of the three by obstacle, with no slack.
+
+    Exact by construction (``shade_pipeline.horizon.SweptCubes``), so a single
+    disagreeing cell is corruption, not noise. Alongside it, two facts about
+    the habit raster: only vegetation has a habit, and all of it does; and a
+    deciduous cell inside the grid means the deciduous cube must exist (its
+    absence is only legitimate when the sweep found no deciduous cell).
+    """
+    rows, cols = grid_shape(metadata.bbox, metadata.resolution_m)
+    has_deciduous_cube = (directory / HORIZON_DECIDUOUS_FILENAME).exists()
+    off = 0
+    habit_off_vegetation = 0
+    vegetation_without_habit = 0
+    deciduous_cells = 0
+    with (
+        rasterio.open(directory / HORIZON_FILENAME) as horizon,
+        rasterio.open(directory / HORIZON_NOVEG_FILENAME) as noveg,
+        rasterio.open(directory / HORIZON_EVERGREEN_FILENAME) as evergreen,
+        rasterio.open(directory / LEAF_HABIT_FILENAME) as habit_src,
+        rasterio.open(directory / LANDCOVER_FILENAME) as landcover_src,
+    ):
+        deciduous = (
+            rasterio.open(directory / HORIZON_DECIDUOUS_FILENAME) if has_deciduous_cube else None
+        )
+        try:
+            for window in _windows(rows, cols, window_size):
+                expected = np.maximum(noveg.read(window=window), evergreen.read(window=window))
+                if deciduous is not None:
+                    np.maximum(expected, deciduous.read(window=window), out=expected)
+                off += int((horizon.read(window=window) != expected).any(axis=0).sum())
+                habit = habit_src.read(1, window=window)
+                vegetation = landcover_src.read(1, window=window) == Landcover.VEGETATION
+                habit_off_vegetation += int(((habit != LeafHabit.NONE) & ~vegetation).sum())
+                vegetation_without_habit += int(((habit == LeafHabit.NONE) & vegetation).sum())
+                deciduous_cells += int((habit == LeafHabit.DECIDUOUS).sum())
+        finally:
+            if deciduous is not None:
+                deciduous.close()
+    problems: list[str] = []
+    if off:
+        problems.append(
+            f"{off} px where the full horizon is not the maximum of the vegetation-free, "
+            "evergreen and deciduous ones -- a cube lost data"
+        )
+    if habit_off_vegetation:
+        problems.append(f"{habit_off_vegetation} px with a leaf habit but no vegetation")
+    if vegetation_without_habit:
+        problems.append(f"{vegetation_without_habit} px of vegetation with no leaf habit")
+    if deciduous_cells and not has_deciduous_cube:
+        problems.append(f"{deciduous_cells} deciduous px but no {HORIZON_DECIDUOUS_FILENAME}")
+    return CheckResult("horizon by habit", "; ".join(problems) or None)
 
 
 def _check_tree_corroboration(directory: Path, metadata: BuildMetadata) -> CheckResult:
@@ -387,6 +458,8 @@ def _check_classes(directory: Path, metadata: BuildMetadata, window_size: int) -
     categorical = [(CANOPY_FILENAME, [0, 1]), (LANDCOVER_FILENAME, landcover_values)]
     if (directory / TREE_INVENTORY_FILENAME).exists():
         categorical.append((TREE_INVENTORY_FILENAME, [ZONE_NONE, ZONE_DENSE, ZONE_NEAR]))
+    if (directory / LEAF_HABIT_FILENAME).exists():
+        categorical.append((LEAF_HABIT_FILENAME, [int(member) for member in LeafHabit]))
     problems: list[str] = []
     for name, allowed in categorical:
         bad = 0
@@ -438,6 +511,12 @@ def verify_artifacts(
     if (directory / HORIZON_NOVEG_FILENAME).exists():
         echo("verifying horizon-noveg invariant")
         results.append(_check_horizon_noveg(directory, metadata, window_size))
+    if all(
+        (directory / name).exists()
+        for name in (HORIZON_NOVEG_FILENAME, HORIZON_EVERGREEN_FILENAME, LEAF_HABIT_FILENAME)
+    ):
+        echo("verifying horizons by habit")
+        results.append(_check_horizon_by_habit(directory, metadata, window_size))
     if (directory / COVERAGE_FILENAME).exists():
         echo("verifying computation area")
         results.append(_check_coverage(directory, metadata, window_size))

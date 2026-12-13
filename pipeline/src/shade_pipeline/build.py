@@ -24,9 +24,12 @@ from shade_core.artifacts import (
     COVERAGE_FILENAME,
     DSM_FILENAME,
     DTM_FILENAME,
+    HORIZON_DECIDUOUS_FILENAME,
+    HORIZON_EVERGREEN_FILENAME,
     HORIZON_FILENAME,
     HORIZON_NOVEG_FILENAME,
     LANDCOVER_FILENAME,
+    LEAF_HABIT_FILENAME,
     METADATA_FILENAME,
     TREE_INVENTORY_FILENAME,
     ArtifactInput,
@@ -35,6 +38,7 @@ from shade_core.artifacts import (
     DeclutterBuildParams,
     HorizonBuildParams,
     LandcoverBuildParams,
+    LeafHabitBuildParams,
     SourceDates,
     TreeInventoryBuildParams,
 )
@@ -61,6 +65,16 @@ from shade_pipeline.footprints import (
 )
 from shade_pipeline.grid import buffer_pixels, grid_shape, padded_bbox, transform_from_bbox
 from shade_pipeline.horizon import ANGLE_MAX_DEG, HorizonParams, compute_horizon_tiled
+from shade_pipeline.leafhabit import (
+    HABIT_CODES,
+    InventoryPoints,
+    all_evergreen,
+    assign_habit,
+    file_sha256,
+    inventory_files,
+    load_habit_table,
+    read_inventory,
+)
 from shade_pipeline.progress import format_bytes, format_duration
 from shade_pipeline.rasterize import (
     BUILDING_MARGIN_M,
@@ -247,6 +261,35 @@ def build_city(
         )
         phase("trees", phase_start, specimens=len(tree_positions))
 
+    # The species inventory, before the binning too: a missing CSV or table has
+    # to fail now. The trees cover the padded bbox plus the radius, because the
+    # sweep reads the crowns of the whole margin.
+    habit_points: InventoryPoints | None = None
+    habit_files: list[Path] = []
+    if config.leaf_habit is not None:
+        phase_start = time.monotonic()
+        habit_files = inventory_files(config.leaf_habit.inventory)
+        reach = config.leaf_habit.radius_m
+        habit_points = read_inventory(
+            habit_files,
+            x_column=config.leaf_habit.x_column,
+            y_column=config.leaf_habit.y_column,
+            species_column=config.leaf_habit.species_column,
+            table=load_habit_table(Path(config.leaf_habit.table)),
+            bounds=(padded[0] - reach, padded[1] - reach, padded[2] + reach, padded[3] + reach),
+        )
+        say(
+            f"{len(habit_points.habit):,} inventoried trees with a leaf habit "
+            f"({habit_points.unresolved:,} whose species the table does not resolve) in "
+            f"{format_duration(time.monotonic() - phase_start)}"
+        )
+        phase(
+            "leaf_habit_inventory",
+            phase_start,
+            trees=len(habit_points.habit),
+            unresolved=habit_points.unresolved,
+        )
+
     phase_start = time.monotonic()
     classes = CLASSES_BY_SOURCE.get(config.sources.get("lidar", "pnoa"), PNOA_CLASSES)
     stack = rasterize_lidar(
@@ -297,6 +340,32 @@ def build_city(
         phase("declutter", phase_start, linear_px=cleaned.linear_px, slab_px=cleaned.slab_px)
     del built  # city-sized; nothing downstream of the declutter wants it
 
+    # After the footprint override, which is the last thing to change the
+    # landcover: a crown relabelled as roof has no habit.
+    phase_start = time.monotonic()
+    if habit_points is not None and config.leaf_habit is not None:
+        habit, habit_counts = assign_habit(
+            stack.landcover,
+            stack.transform,
+            habit_points,
+            radius_m=config.leaf_habit.radius_m,
+            default=HABIT_CODES[config.leaf_habit.default],
+        )
+    else:
+        habit, habit_counts = all_evergreen(stack.landcover)
+    say(
+        f"leaf habit: {habit_counts.evergreen:,} evergreen and {habit_counts.deciduous:,} "
+        f"deciduous vegetation cells ({habit_counts.by_nearest_tree:,} by the nearest tree, "
+        f"{habit_counts.by_patch:,} by their patch, {habit_counts.by_default:,} by default) in "
+        f"{format_duration(time.monotonic() - phase_start)}"
+    )
+    phase(
+        "leaf_habit",
+        phase_start,
+        evergreen=habit_counts.evergreen,
+        deciduous=habit_counts.deciduous,
+    )
+
     rows, cols = grid_shape(config.bbox, resolution)
     inner = (pad, pad + rows, pad, pad + cols)
     out_dir = output_root / config.id / ARTIFACT_VERSION
@@ -333,6 +402,7 @@ def build_city(
             inner,
             coverage=coverage,
             scratch_dir=Path(scratch),
+            habit=habit,
             progress=progress,
             events=events,
         )
@@ -369,10 +439,42 @@ def build_city(
                 "surface": "vegetation lowered to terrain",
             },
         )
+        for path, cube, surface in (
+            (
+                HORIZON_EVERGREEN_FILENAME,
+                result.angles_evergreen_q,
+                "evergreen tree columns alone",
+            ),
+            (
+                HORIZON_DECIDUOUS_FILENAME,
+                result.angles_deciduous_q,
+                "deciduous tree columns alone",
+            ),
+        ):
+            if cube is None:
+                continue
+            timed_cog(
+                out_dir / path,
+                cube,
+                tags={
+                    **common,
+                    "angle_max_deg": str(ANGLE_MAX_DEG),
+                    "sectors": str(params.sectors),
+                    "max_distance_m": str(params.max_distance_m),
+                    "observer_height_m": str(params.observer_height_m),
+                    "surface": surface,
+                },
+            )
         del result
     timed_cog(out_dir / DSM_FILENAME, stack.dsm[crop], tags=common)
     timed_cog(out_dir / DTM_FILENAME, stack.dtm[crop], tags=common)
     timed_cog(out_dir / LANDCOVER_FILENAME, stack.landcover[crop], tags=common)
+    timed_cog(
+        out_dir / LEAF_HABIT_FILENAME,
+        habit[crop],
+        tags={**common, "evergreen": "1", "deciduous": "2"},
+    )
+    del habit
     canopy = canopy_mask(stack.dsm[crop], stack.dtm[crop], stack.landcover[crop])
     timed_cog(
         out_dir / CANOPY_FILENAME,
@@ -462,6 +564,23 @@ def build_city(
             covered_fraction=float(coverage.sum()) / coverage.size,
         ),
         tree_inventory=tree_params,
+        leaf_habit=LeafHabitBuildParams(
+            source=[str(path) for path in habit_files] or None,
+            source_sha256={str(path): file_sha256(path) for path in habit_files},
+            table=None if config.leaf_habit is None else config.leaf_habit.table,
+            table_sha256=None
+            if config.leaf_habit is None
+            else file_sha256(Path(config.leaf_habit.table)),
+            radius_m=None if config.leaf_habit is None else config.leaf_habit.radius_m,
+            default="evergreen" if config.leaf_habit is None else config.leaf_habit.default,
+            trees=0 if habit_points is None else len(habit_points.habit),
+            trees_unresolved=0 if habit_points is None else habit_points.unresolved,
+            cells_by_nearest_tree=habit_counts.by_nearest_tree,
+            cells_by_patch=habit_counts.by_patch,
+            cells_by_default=habit_counts.by_default,
+            cells_evergreen=habit_counts.evergreen,
+            cells_deciduous=habit_counts.deciduous,
+        ),
         no_blocker_value=NO_BLOCKER,
         software={name: importlib_metadata.version(name) for name in _VERSIONED_PACKAGES},
         inputs=[

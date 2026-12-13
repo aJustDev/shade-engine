@@ -42,6 +42,8 @@ shade-docs: learning/habito-foliar-y-fenologia.md
 """
 
 import csv
+import glob
+import hashlib
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -221,6 +223,44 @@ def load_habit_table(path: Path) -> dict[str, int]:
                 raise ValueError(f"{path}: species {row['especie_id']}: unknown habit {habit!r}")
             table[row["especie_id"].strip()] = HABIT_CODES[habit]
     return table
+
+
+def inventory_files(patterns: Sequence[str]) -> list[Path]:
+    """The inventory CSVs a city's globs name, sorted; refuses a glob that matches nothing.
+
+    A missing inventory is not a city without one: the build would quietly
+    make every crown evergreen, and that is a claim, not a fallback.
+    """
+    files: list[Path] = []
+    for pattern in patterns:
+        matched = sorted(Path(path) for path in glob.glob(pattern))
+        if not matched:
+            raise FileNotFoundError(f"leaf habit inventory: nothing matches {pattern!r}")
+        files.extend(matched)
+    return files
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def all_evergreen(landcover: npt.NDArray[np.uint8]) -> tuple[npt.NDArray[np.uint8], HabitCounts]:
+    """The habit of a city with no inventory: every vegetation cell evergreen, declared.
+
+    That is how the engine behaved before it knew about leaves, so a city that
+    declares nothing keeps its winter shade exactly as it was, and gains the
+    exact tree shade of fase 14 all the same.
+    """
+    vegetation = landcover == Landcover.VEGETATION
+    cells = int(np.count_nonzero(vegetation))
+    habit = np.where(vegetation, HABIT_EVERGREEN, HABIT_NONE).astype(np.uint8)
+    return habit, HabitCounts(
+        by_nearest_tree=0, by_patch=0, by_default=cells, evergreen=cells, deciduous=0
+    )
 
 
 @dataclass(frozen=True)

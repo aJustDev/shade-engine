@@ -98,7 +98,7 @@ REFERENCE_SECTORS: Final = 64
 REFERENCE_SAMPLES: Final = 500.0
 """``max_distance_m / resolution_m`` of the timed build: samples per sector."""
 
-ARTIFACT_BYTES_PER_COVERED_PIXEL: Final = 155
+ARTIFACT_BYTES_PER_COVERED_PIXEL: Final = 310
 """Compressed size of a finished artifact directory, per covered pixel.
 
 Cordoba's 56 Mpx build writes about 8.6 GB of COGs, nearly all of it the three
@@ -106,6 +106,11 @@ horizon cubes. Per *covered* pixel, not per swept one: a tile the area only
 grazes is swept whole but written masked, and a masked pixel is a run of zeros
 that compresses to nothing. Checked against a masked montilla-test build (517k
 covered px, 71.4 MiB written): 7% high, which is the direction a plan wants.
+
+Doubled for fase 14: the two cubes of tree columns compress no better than
+the full one, because a tree 400 m away still raises every sector a little.
+``barcelona-test`` went from 104 to 207 MiB (x1.99) for its 1 Mpx; a city
+with no inventory only gains the evergreen cube, so this errs high there.
 """
 
 
