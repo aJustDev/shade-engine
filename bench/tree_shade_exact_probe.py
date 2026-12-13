@@ -8,19 +8,21 @@ This compares, outside the crowns and off the roofs:
 
 - today: ``STATE_SHADE_VEGETATION``;
 - option 2: that plus ``STATE_SHADE_BOTH`` (a third set lit by either toggle);
-- exact: a vegetation-only horizon over the patch, computed here (buildings
-  felled to the DTM, 14 s for the patch), against the sun.
+- exact: the horizon of the tree columns alone (every other cell out of the
+  sweep), which is what fase 14 builds: relief shade is never tree shade;
+- with relief: buildings felled to the DTM but terrain kept, the first
+  version of this probe. It counts hillside shade as the trees'.
 
-Measured on the default patch:
+Measured on the Eixample patch (600 m at 430450,4582350), first version:
 
-    21 dic 13:00  hoy 10.6%  opcion 2 39.8%  exacta 69.8%
-    21 jun 13:00  hoy 16.7%  opcion 2 19.9%  exacta 26.9%
+    21 dic 13:00  hoy 10.6%  opcion 2 39.8%  con relieve 69.8%
+    21 jun 13:00  hoy 16.7%  opcion 2 19.9%  con relieve 26.9%
 
-Writes the three panels per date, and a zoom, as PNG with the tiles' colours.
+Writes the panels per date, and a zoom, as PNG with the tiles' colours.
 
-    uv run python bench/tree_shade_exact_probe.py [artifact_dir x0 y0 out_dir]
+    uv run python bench/tree_shade_exact_probe.py [artifact_dir x0 y0 out_dir [size]]
 
-shade-docs: ROADMAP.md
+shade-docs: milestones/fase-14-sombra-de-arbol-y-hoja-caduca.md
 """
 
 import os
@@ -42,7 +44,8 @@ from shade_pipeline.shade_raster import compute_state_raster
 ART = sys.argv[1] if len(sys.argv) > 1 else "data/cities/barcelona/v1"
 X0, Y0 = (int(sys.argv[2]), int(sys.argv[3])) if len(sys.argv) > 3 else (430450, 4582350)
 OUT = sys.argv[4] if len(sys.argv) > 4 else "data/bench/tree-shade"
-SIZE, PAD = 600, 500  # the patch, and the sweep radius around it
+SIZE = int(sys.argv[5]) if len(sys.argv) > 5 else 600  # the patch side, m
+PAD = 500  # the sweep radius around it
 os.makedirs(OUT, exist_ok=True)
 params = HorizonParams()
 t0 = time.monotonic()
@@ -57,13 +60,17 @@ with rasterio.open(f"{ART}/dtm.tif") as s:
 with rasterio.open(f"{ART}/landcover.tif") as s:
     lc = s.read(1, window=big)
 inner = (PAD, PAD + SIZE, PAD, PAD + SIZE)
-# Vegetation-only world: buildings felled to the ground they stand on.
+datum = float(np.nanmin(dtm))
+# Tree columns alone: every other cell drops out of the sweep (-inf never wins
+# the max, and its angle clips to 0).
+dsm_trees = np.where(lc == Landcover.VEGETATION, dsm, -np.inf).astype(np.float32)
+trees_q, _, _ = quantized_horizon_block(dsm_trees, dtm, lc, 1.0, params, inner, datum)
+print(f"tree-columns cube for {SIZE}x{SIZE} in {time.monotonic() - t0:.0f}s")
+# The first version: buildings felled to the ground they stand on, terrain kept.
 dsm_veg = np.where(lc == Landcover.BUILDING, dtm, dsm)
 lc_veg = np.where(lc == Landcover.BUILDING, Landcover.GROUND, lc).astype(np.uint8)
-veg_q, _, terrain_q = quantized_horizon_block(
-    dsm_veg, dtm, lc_veg, 1.0, params, inner, float(np.nanmin(dtm))
-)
-print(f"vegetation-only cube for {SIZE}x{SIZE} in {time.monotonic() - t0:.0f}s")
+veg_q, _, _ = quantized_horizon_block(dsm_veg, dtm, lc_veg, 1.0, params, inner, datum)
+print(f"with-relief cube for {SIZE}x{SIZE} in {time.monotonic() - t0:.0f}s")
 
 r0, r1 = int(T.f - (Y0 + SIZE)), int(T.f - Y0)
 c0, c1 = int(X0 - T.c), int(X0 + SIZE - T.c)
@@ -107,7 +114,8 @@ for day in ("2026-12-21", "2026-06-21"):
     st = compute_state_raster(ART, sun)[r0:r1, c0:c1]
     today = st == 2
     option2 = (st == 2) | (st == 4)
-    exact = np.float64(sun.elevation_deg) < interp(veg_q, sun)
+    exact = np.float64(sun.elevation_deg) < interp(trees_q, sun)
+    relief = np.float64(sun.elevation_deg) < interp(veg_q, sun)
     street = ~roof & ~canopy
 
     def pct(mask, street=street):
@@ -115,9 +123,9 @@ for day in ("2026-12-21", "2026-06-21"):
 
     print(
         f"{day} 13:00 elev {sun.elevation_deg:.1f}: street outside crowns in tree shade:"
-        f" today {pct(today):.1f}%, option 2 {pct(option2):.1f}%, exact {pct(exact):.1f}%;"
-        f" exact missed by option 2 {pct(exact & ~option2):.1f}%,"
-        f" option 2 not in exact {pct(option2 & ~exact):.1f}%"
+        f" today {pct(today):.1f}%, option 2 {pct(option2):.1f}%, exact {pct(exact):.1f}%,"
+        f" with relief {pct(relief):.1f}%; exact missed by option 2"
+        f" {pct(exact & ~option2):.1f}%, option 2 not in exact {pct(option2 & ~exact):.1f}%"
     )
     rows.append((day, [paint(today), paint(option2), paint(exact)]))
 
@@ -126,7 +134,7 @@ W = SIZE * 3 + 40
 H = (SIZE + 40) * 2 + 10
 canvas = Image.new("RGB", (W, H), (15, 16, 20))
 draw = ImageDraw.Draw(canvas)
-titles = ["Hoy", "Opcion 2 (solo arbol + los dos)", "Exacta (horizonte solo vegetacion)"]
+titles = ["Hoy", "Opcion 2 (solo arbol + los dos)", "Exacta (columnas de arbol)"]
 for i, (day, panels) in enumerate(rows):
     y = i * (SIZE + 40) + 30
     for j, p in enumerate(panels):
@@ -142,7 +150,8 @@ canvas.save(f"{OUT}/sombra-arbol-prueba.png")
 print("saved")
 
 # Zoomed view: 220 x 220 m in the middle, x3, December only, plus the street shares.
-z0, z1 = 190, 410
+z0 = SIZE // 2 - 110
+z1 = z0 + 220
 dec = rows[0][1]
 Z = 3
 S = (z1 - z0) * Z
