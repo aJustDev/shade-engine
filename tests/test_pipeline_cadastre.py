@@ -192,15 +192,17 @@ def test_an_exception_answer_is_never_written_to_the_cache(tmp_path: Path) -> No
     )
 
     assert source.fetch((0.0, 0.0, 400.0, 400.0), "EPSG:25830") == []
-    assert list(tmp_path.iterdir()) == []
-    # And the next run asks again instead of believing the file. The count is
-    # per run, not one: a refused window is asked for in quarters down to the
-    # floor (400 -> 200 -> 100 m: 1 + 4 + 16), and none of that is cached.
+    assert list(tmp_path.glob("*.gml")) == []
+    # A refused window is asked for in quarters down to the floor (400 -> 200
+    # -> 100 m: 1 + 4 + 16). What the cache keeps is that the 400 and 200 m
+    # windows were too big (a ``.split`` marker, not an answer), so the next
+    # run goes straight to the 100 m ones -- and asks them again instead of
+    # believing a file.
     first = calls["n"]
     source.fetch((0.0, 0.0, 400.0, 400.0), "EPSG:25830")
     assert first == 21
-    assert calls["n"] == 2 * first
-    assert list(tmp_path.iterdir()) == []
+    assert calls["n"] == first + 16
+    assert list(tmp_path.glob("*.gml")) == []
 
 
 def test_the_service_being_down_is_an_empty_layer_and_not_a_failed_build(
@@ -391,3 +393,62 @@ def test_every_window_emits_a_progress_event(tmp_path: Path) -> None:
         ("window", 2, 2),
     ]
     assert all(event.step == "cadastre" for event in events)
+
+
+NO_RECORDS_ANSWER = b"""<?xml version='1.0' encoding="ISO-8859-1" standalone="no"?>
+<ExceptionReport xmlns="http://www.opengis.net/ows/1.1" version="2.0.0">
+<Exception exceptionCode="OperationProcessingFailed">
+<ExceptionText><![CDATA[No records founded for BBOX and SRS provided]]></ExceptionText>
+</Exception>
+</ExceptionReport>
+"""
+
+
+def test_a_window_split_once_is_not_asked_whole_again(tmp_path: Path) -> None:
+    """Barcelona's rerun from a warm cache spent 41 minutes on timeouts it had seen.
+
+    Each window split the first time was asked whole again on the next run,
+    and only after its minute of timeout went to the quarters it already had.
+    """
+    good = _collection(_square("ES.SDGC.BU.A", 10.0, 10.0))
+    asked: list[str] = []
+
+    def dense(request: httpx.Request) -> httpx.Response:
+        bbox = request.url.params["bbox"]
+        asked.append(bbox)
+        if bbox.startswith("0.0,0.0,400.0,400.0"):
+            raise httpx.ReadTimeout("66 s to the first byte")
+        return httpx.Response(200, content=good)
+
+    source = CadastreSource(
+        cache_dir=tmp_path, client=httpx.Client(transport=httpx.MockTransport(dense))
+    )
+    source.fetch_report((0.0, 0.0, 400.0, 400.0), "EPSG:25830")
+    assert len(asked) == 5
+    asked.clear()
+    lines: list[str] = []
+
+    report = source.fetch_report((0.0, 0.0, 400.0, 400.0), "EPSG:25830", progress=lines.append)
+
+    assert asked == []
+    assert (report.windows, report.cached, report.failed, report.split) == (4, 4, 0, 1)
+    assert any("too big last time" in line for line in lines)
+
+
+def test_no_records_is_an_empty_window_and_not_a_lost_one(tmp_path: Path) -> None:
+    """The sea answers "no records": nothing to draw, nothing to ask again."""
+    calls = {"n": 0}
+
+    def sea(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, content=NO_RECORDS_ANSWER)
+
+    source = CadastreSource(
+        cache_dir=tmp_path, client=httpx.Client(transport=httpx.MockTransport(sea))
+    )
+
+    report = source.fetch_report((0.0, 0.0, 400.0, 400.0), "EPSG:25830")
+    again = source.fetch_report((0.0, 0.0, 400.0, 400.0), "EPSG:25830")
+
+    assert (report.windows, report.fetched, report.failed, report.polygons) == (1, 1, 0, ())
+    assert (again.cached, again.failed, calls["n"]) == (1, 0, 1)

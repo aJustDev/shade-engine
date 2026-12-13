@@ -100,6 +100,18 @@ wait with the density, and 125 m is two halvings below the 500 m default --
 an eighth of the area -- past which a failure is not about size.
 """
 
+SPLIT_SUFFIX: Final = ".split"
+"""Marker of a window the service found too big, beside where its answer would be."""
+
+NO_RECORDS: Final = "No records founded"
+"""How the service says a window holds no building (sea, a field): an empty answer.
+
+It comes as an ``ExceptionReport``, like a refusal, but it is not one: asking
+again gets the same nothing. Read as zero buildings it is cached like any other
+answer, instead of being re-asked on every run and reported as a lost window
+(132 of Barcelona's 1.113, all of them sea or 8 m slivers of the bbox edge).
+"""
+
 CADASTRE_FILENAME: Final = "cadastre.geojson"
 """The layer, under ``tiles/``, next to the LiDAR outlines it is compared to."""
 
@@ -201,6 +213,12 @@ class CadastreSource:
         an ``Area of extension out of limits`` written to disk would be replayed
         as this window's answer on every later run, and the city would go on
         missing the same block for ever without anything ever failing.
+
+        What *is* remembered of a window that was too big is that it was: a
+        ``.split`` marker beside where its answer would be. Without it a warm
+        cache asked every split window whole again and sat through its
+        timeout before reaching the quarters it already had -- 41 minutes of
+        Barcelona's 2026-12-13 rerun, for no new byte.
         """
         say = progress if progress is not None else lambda _message: None
         pending = list(_windows(bbox, self.window_m))
@@ -208,12 +226,34 @@ class CadastreSource:
         fetched = cached = split = done = 0
         failures: list[str] = []
         started = time.monotonic()
+
+        def window_event() -> None:
+            elapsed = time.monotonic() - started
+            emit(
+                events,
+                "cadastre",
+                "window",
+                done=done,
+                total=done + len(pending),
+                eta_s=round(elapsed / done * len(pending), 1),
+            )
+
         while pending:
             window = pending.pop(0)
             done += 1
             total = done + len(pending)
             path = self.cache_dir / _cache_name(window, crs)
+            marker = path.with_suffix(SPLIT_SUFFIX)
             from_disk = path.exists()
+            if not from_disk and marker.exists() and _side(window) > MIN_WINDOW_M:
+                pending[0:0] = _quarters(window)
+                split += 1
+                say(
+                    f"cadastre [{done}/{total + 4}] {_label(window)} too big last time; "
+                    f"asking in quarters"
+                )
+                window_event()
+                continue
             try:
                 payload = path.read_bytes() if from_disk else self._download(window, crs)
                 buildings = _buildings(payload)
@@ -224,6 +264,8 @@ class CadastreSource:
                     # moves on and the log reads as one story per window.
                     pending[0:0] = _quarters(window)
                     split += 1
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.touch()
                     say(
                         f"cadastre [{done}/{total + 4}] {_label(window)} {reason}; "
                         f"asking in quarters"
@@ -243,15 +285,7 @@ class CadastreSource:
                     f"cadastre [{done}/{total}] {_label(window)} {len(buildings)} buildings"
                     + (" (cached)" if from_disk else "")
                 )
-            elapsed = time.monotonic() - started
-            emit(
-                events,
-                "cadastre",
-                "window",
-                done=done,
-                total=done + len(pending),
-                eta_s=round(elapsed / done * len(pending), 1),
-            )
+            window_event()
         return CadastreResult(
             polygons=tuple(polygon for polygon in found.values() if polygon.area >= MIN_AREA_M2),
             windows=fetched + cached + len(failures),
@@ -415,6 +449,8 @@ def _buildings(payload: bytes) -> dict[str, Polygon]:
         text = " ".join(
             node.text or "" for node in root.iter() if _local(node.tag).endswith("Text")
         )
+        if NO_RECORDS in text:
+            return {}
         raise CadastreError(text.strip() or "the service returned an exception with no text")
 
     found: dict[str, Polygon] = {}
