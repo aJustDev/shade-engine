@@ -24,3 +24,22 @@ sources:
   lidar_coverage: ICGC LiDAR Territorial v3.1, vuelos 2021-2023, 256 hojas de 1 km (32 de mar no existen) # informativo
 attribution:
   - Obra derivada de LiDAR Territorial v3.1 2021-2023 CC-BY 4.0 icgc.cat
+  - Especies y habito foliar del Atles de la Biodiversitat y arbrat de Barcelona, CC-BY 4.0 Ajuntament de Barcelona
+# Habito foliar (fase 14): el inventario de arbolado de Open Data BCN (viari,
+# parcs y zona; se baja a mano a data/trees/barcelona) da la especie de cada
+# arbol, y cities/barcelona/leaf-habit.csv (scripts/leaf_habit_table.py, desde
+# el Atles de la Biodiversitat) su habito. Calendario binario: con hoja del
+# 10 de abril al 1 de diciembre, una estimacion (el platano brota hacia
+# mediados de marzo y la hoja cae entre noviembre y diciembre).
+leaf_habit:
+  inventory:
+    - data/trees/barcelona/*/*.csv
+  x_column: x_etrs89
+  y_column: y_etrs89
+  species_column: cat_especie_id
+  table: cities/barcelona/leaf-habit.csv
+  radius_m: 8
+  default: evergreen
+  calendar:
+    leaf_on: "04-10"
+    leaf_off: "12-01"
