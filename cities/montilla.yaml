@@ -3,8 +3,8 @@ name: Montilla
 country: ES
 timezone: Europe/Madrid
 crs: EPSG:25830 # UTM 30N ETRS89, mismo huso que Cordoba
-bbox: [352889, 4157095, 357142, 4163509] # casco urbano + margen, en CRS local (metros)
-area: cities/montilla/area.geojson
+bbox: [352937, 4157164, 356767, 4162534] # casco urbano + margen, en CRS local (metros)
+area: cities/montilla/area.geojson # casco urbano del Catastro + 100 m: shade-engine urban-area montilla --ine 14042
 resolution_m: 1.0
 horizon_sectors: 64
 horizon_max_distance_m: 500 # radio del barrido; tambien buffer del bbox
@@ -14,3 +14,5 @@ sources:
   lidar_coverage: PNOA 3a cobertura 2024, 5 pt/m2, clasificacion NPC01 # informativo
 attribution:
   - Obra derivada de PNOA-cob3 2022-2025 CC-BY 4.0 scne.es
+  - Area de calculo derivada de la cartografia de la Direccion General del Catastro
+  - Limite municipal (c) Instituto Geografico Nacional, CC-BY 4.0 ign.es

@@ -3,8 +3,8 @@ name: Lucena
 country: ES
 timezone: Europe/Madrid # IANA; se valida al cargar
 crs: EPSG:25830 # ETRS89 / UTM zone 30N
-bbox: [366987, 4140305, 370965, 4142629] # en CRS local (metros), no lat/lon
-area: cities/lucena/area.geojson # area de computo dentro del bbox (ADR-020)
+bbox: [363938, 4135034, 372373, 4143734] # en CRS local (metros), no lat/lon
+area: cities/lucena/area.geojson # casco urbano del Catastro + 100 m: shade-engine urban-area lucena --ine 14038
 resolution_m: 1.0
 horizon_sectors: 64
 horizon_max_distance_m: 500.0 # radio del barrido; tambien buffer del bbox
@@ -13,3 +13,5 @@ sources:
   pnoa_series: LIDA3 # codSerie del centro de descargas
 attribution:
   - Obra derivada de PNOA-cob3 2022-2025 CC-BY 4.0 scne.es
+  - Area de calculo derivada de la cartografia de la Direccion General del Catastro
+  - Limite municipal (c) Instituto Geografico Nacional, CC-BY 4.0 ign.es
