@@ -5,6 +5,7 @@ the individual commands remain, both because they are what ``run`` calls and
 because a single phase is often all you want.
 """
 
+import re
 import signal
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
+import httpx
 import typer
 
 from shade_core.artifacts import METADATA_FILENAME
@@ -99,6 +101,15 @@ from shade_pipeline.tiles import (
     city_ladder_instants,
 )
 from shade_pipeline.trees import WfsTreeSource
+from shade_pipeline.urban import (
+    DEFAULT_URBAN_CACHE,
+    JOIN_M,
+    OfficialSources,
+    UrbanAreaError,
+    project,
+    to_wgs84_geojson,
+    town_area,
+)
 from shade_pipeline.verify import VerificationError, format_report, verify_artifacts
 
 app = typer.Typer(help="Offline pipeline that turns LiDAR into per-city shade artifacts.")
@@ -892,6 +903,62 @@ def area(
     destination.write_text(area_geojson(drawn, config.id), encoding="utf-8")
     config_path.write_text(updated, encoding="utf-8")
     typer.echo(f"\nwrote {destination} and updated {config_path}")
+
+
+@app.command("urban-area")
+def urban_area(
+    city: str,
+    ine: Annotated[str, typer.Option(help="INE code of the municipality, five digits")],
+    cadastre: Annotated[
+        str | None,
+        typer.Option(help="The cadastre's code when it is not the INE one (Cordoba: 14900)"),
+    ] = None,
+    margin: Annotated[float, typer.Option(help="Metres of margin around the town")] = 100.0,
+    join: Annotated[
+        float, typer.Option(help="Pieces closer than this many metres are the town")
+    ] = JOIN_M,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            help="Where the GeoJSON goes (default: data/cache/urban/<ine>/<city>.geojson)"
+        ),
+    ] = None,
+    cache_dir: Annotated[
+        Path, typer.Option(help="Download cache for the cadastre and IGN files")
+    ] = DEFAULT_URBAN_CACHE,
+) -> None:
+    """Build CITY's computation area from the cadastre's urban blocks and the IGN term.
+
+    The town as the cadastre sees it -- its urban blocks with the streets
+    closed and the holes filled -- plus MARGIN, only the main town, clipped to
+    the municipal term. It writes a GeoJSON and stops: ``shade-engine area
+    CITY <file>`` prices it and ``--write`` applies it, as for a drawn area.
+    """
+    code = cadastre if cadastre is not None else ine
+    for name, value in (("--ine", ine), ("--cadastre", code)):
+        if not re.fullmatch(r"\d{5}", value):
+            typer.echo(f"error: {name} wants a five-digit code, got {value!r}", err=True)
+            raise typer.Exit(1)
+    sources = OfficialSources(cache_dir=cache_dir)
+    try:
+        blocks = sources.blocks(code)
+        term = project(sources.term(ine), WGS84, blocks.crs)
+        result = town_area(blocks, term, margin_m=margin, join_m=join)
+    except (UrbanAreaError, httpx.HTTPError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    destination = output if output is not None else cache_dir / ine / f"{city}.geojson"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        to_wgs84_geojson(result, city, f"Catastro (manzanas {code}) + IGN (termino {ine})"),
+        encoding="utf-8",
+    )
+    typer.echo(
+        f"{result.blocks:,} urban blocks of {ine}: town {result.town_km2:.2f} km2, "
+        f"area with {margin:g} m of margin {result.geometry.area / 1e6:.2f} km2 "
+        f"({result.pieces_dropped} outlying piece(s) left out)"
+    )
+    typer.echo(f"written to {destination}; next: shade-engine area {city} {destination}")
 
 
 @app.command()
