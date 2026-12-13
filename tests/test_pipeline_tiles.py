@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import rasterio
 import yaml
+from numpy.testing import assert_array_equal
 from PIL import Image
 from pmtiles.reader import MmapSource, Reader
 from pmtiles.tile import Compression, TileType
@@ -55,6 +56,7 @@ from shade_pipeline.shade_raster import (
     STATE_SHADE_VEGETATION,
     STATE_SUN,
     compute_state_raster,
+    compute_state_rasters,
     read_shade_fields,
     signed_distance,
     write_mask_distances,
@@ -228,6 +230,18 @@ def test_state_raster_canopy_overrides_sun(built_city: Path, tmp_path: Path) -> 
     assert int(state[row, col]) == STATE_SHADE_VEGETATION
 
 
+def _legacy_copy(built_city: Path, target: Path) -> Path:
+    """The fixture as an artifact from before fase 14: no skylines by cause."""
+    shutil.copytree(built_city, target)
+    for name in (
+        artifacts.HORIZON_EVERGREEN_FILENAME,
+        artifacts.HORIZON_DECIDUOUS_FILENAME,
+        artifacts.LEAF_HABIT_FILENAME,
+    ):
+        (target / name).unlink(missing_ok=True)
+    return target
+
+
 def test_state_raster_splits_vegetation_by_the_counterfactual(
     built_city: Path, tmp_path: Path
 ) -> None:
@@ -235,10 +249,12 @@ def test_state_raster_splits_vegetation_by_the_counterfactual(
 
     The blocker class is forced to VEGETATION on a pixel the cube shades, which
     is the Corredera case in miniature: a crown wins the argmax over a wall
-    that closes the sky anyway.
+    that closes the sky anyway. That is how artifacts from before fase 14
+    answer, and they still load; the answer by cause is the next test.
     """
     sun = sun_position(CORDOBA_LAT, CORDOBA_LON, WINTER_NOON)
     row, col = _shaded_by_building(built_city, sun)
+    built_city = _legacy_copy(built_city, tmp_path / "legacy")
 
     both = tmp_path / "both"
     shutil.copytree(built_city, both)
@@ -251,6 +267,40 @@ def test_state_raster_splits_vegetation_by_the_counterfactual(
     # Open the vegetation-free sky at that pixel: now the crown is all there is.
     _overwrite_band(only_trees, artifacts.HORIZON_NOVEG_FILENAME, row, col, 0)
     assert int(compute_state_raster(only_trees, sun)[row, col]) == STATE_SHADE_VEGETATION
+
+
+def test_state_raster_by_cause_splits_by_the_two_skylines(built_city: Path, tmp_path: Path) -> None:
+    """Fase 14: the tree skyline and the one without trees, each asked on its own.
+
+    A pixel in a building's shadow becomes BOTH when the evergreen columns
+    shade it too, VEGETATION when the vegetation-free sky is then opened, and
+    a deciduous skyline only counts with leaves.
+    """
+    sun = sun_position(CORDOBA_LAT, CORDOBA_LON, WINTER_NOON)
+    row, col = _shaded_by_building(built_city, sun)
+
+    both = tmp_path / "both"
+    shutil.copytree(built_city, both)
+    _overwrite_band(both, artifacts.HORIZON_EVERGREEN_FILENAME, row, col, 255)
+    assert int(compute_state_raster(both, sun)[row, col]) == STATE_SHADE_BOTH
+
+    only_trees = tmp_path / "only-trees"
+    shutil.copytree(both, only_trees)
+    _overwrite_band(only_trees, artifacts.HORIZON_NOVEG_FILENAME, row, col, 0)
+    assert int(compute_state_raster(only_trees, sun)[row, col]) == STATE_SHADE_VEGETATION
+
+    deciduous = tmp_path / "deciduous"
+    shutil.copytree(built_city, deciduous)
+    _overwrite_band(deciduous, artifacts.HORIZON_NOVEG_FILENAME, row, col, 0)
+    with rasterio.open(deciduous / artifacts.HORIZON_EVERGREEN_FILENAME) as src:
+        cube, tags, transform, crs = src.read(), src.tags(), src.transform, str(src.crs)
+    cube[:] = 0
+    cube[:, row, col] = 255
+    write_cog(deciduous / artifacts.HORIZON_DECIDUOUS_FILENAME, cube, transform, crs, tags=tags)
+    leafy, leafless = compute_state_rasters(deciduous, sun)
+    assert int(leafy[row, col]) == STATE_SHADE_VEGETATION
+    assert int(leafless[row, col]) == STATE_SUN
+    assert_array_equal(compute_state_raster(deciduous, sun, leaves=False), leafless)
 
 
 def test_state_raster_canopy_inside_building_shade_is_both(

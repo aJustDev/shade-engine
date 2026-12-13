@@ -124,6 +124,13 @@ class ShadeScene:
     lowered to the terrain. Without it nothing breaks and nothing is ever
     typed :attr:`ShadeType.BOTH`, which is what artifacts built before the
     second cube existed get.
+
+    ``horizon_evergreen`` and ``horizon_deciduous`` are the skylines of the
+    tree columns of each leaf habit alone, and ``leaf_habit`` the
+    :class:`LeafHabit` of every cell (fase 14). With the evergreen one the
+    scene answers by cause (see :func:`is_shaded`); without it, the way it
+    always did. A missing deciduous skyline means there is no deciduous tree
+    in reach.
     """
 
     horizon: HorizonGrid
@@ -134,6 +141,9 @@ class ShadeScene:
     sector_classes: npt.NDArray[np.uint8] | None = None
     horizon_noveg: HorizonGrid | None = None
     observer_height_m: float = 1.6
+    horizon_evergreen: HorizonGrid | None = None
+    horizon_deciduous: HorizonGrid | None = None
+    leaf_habit: npt.NDArray[np.uint8] | None = None
 
 
 @dataclass(frozen=True)
@@ -152,10 +162,19 @@ class ShadeInterval:
     shade_type: ShadeType | None
 
 
-def is_shaded(scene: ShadeScene, x: float, y: float, sun: SunPosition) -> ShadeResult:
-    """Shade verdict for a point (projected CRS meters) under a given sun."""
+def is_shaded(
+    scene: ShadeScene, x: float, y: float, sun: SunPosition, leaves: bool = True
+) -> ShadeResult:
+    """Shade verdict for a point (projected CRS meters) under a given sun.
+
+    ``leaves`` says whether the deciduous trees have them; the caller takes it
+    from the city's leaf calendar and the *date* asked about. It only matters
+    for scenes with skylines by cause (:func:`_shaded_by_cause`).
+    """
     if not sun.is_up:
         return ShadeResult(ShadeState.NIGHT)
+    if scene.horizon_evergreen is not None:
+        return _shaded_by_cause(scene, x, y, sun, leaves)
     row, col = scene.horizon.rowcol(x, y)
     if scene.canopy is not None and bool(scene.canopy[row, col]):
         # Under a crown, but the wall across the street may be closing the sky
@@ -166,6 +185,57 @@ def is_shaded(scene: ShadeScene, x: float, y: float, sun: SunPosition) -> ShadeR
         return ShadeResult(ShadeState.SHADE, under_canopy)
     if sun.elevation_deg < scene.horizon.horizon_at(x, y, sun.azimuth_deg):
         return ShadeResult(ShadeState.SHADE, classify_shade(scene, x, y, sun))
+    return ShadeResult(ShadeState.SUN)
+
+
+def _shaded_by_cause(
+    scene: ShadeScene, x: float, y: float, sun: SunPosition, leaves: bool
+) -> ShadeResult:
+    """The verdict from the skylines by cause: buildings and terrain, then trees.
+
+    Three questions, each against its own skyline, interpolated in azimuth on
+    its own:
+
+    - **does the skyline without trees hold it** (``horizon_noveg``)? That is
+      buildings and terrain;
+    - **do the trees** -- the evergreen columns, and the deciduous ones when
+      they have leaves?
+    - **is the point under a crown that has leaves**? A bare deciduous crown
+      lets the sun through.
+
+    Shaded is the union. Trees and skyline together is :attr:`ShadeType.BOTH`,
+    trees alone :attr:`ShadeType.VEGETATION`, and the skyline alone is typed by
+    the blocker class as before: a building, or untyped for bare ground. The
+    union of the separately interpolated skylines can sit a hair below the
+    interpolated full one, so a few boundary pixels the full cube calls shade
+    are sun here; that is the decided semantics (fase 14), the same in the
+    raster and the tiles.
+    """
+    assert scene.horizon_evergreen is not None
+    elevation, azimuth = sun.elevation_deg, sun.azimuth_deg
+    row, col = scene.horizon.rowcol(x, y)
+    holds = scene.horizon_noveg is not None and elevation < scene.horizon_noveg.horizon_at(
+        x, y, azimuth
+    )
+    trees = elevation < scene.horizon_evergreen.horizon_at(x, y, azimuth) or (
+        leaves
+        and scene.horizon_deciduous is not None
+        and elevation < scene.horizon_deciduous.horizon_at(x, y, azimuth)
+    )
+    if not trees and scene.canopy is not None and bool(scene.canopy[row, col]):
+        # Deciduous only if the habit says so; a crown with no recorded habit
+        # is the declared default, evergreen.
+        deciduous = scene.leaf_habit is not None and (
+            int(scene.leaf_habit[row, col]) == LeafHabit.DECIDUOUS
+        )
+        trees = leaves or not deciduous
+    if trees:
+        return ShadeResult(ShadeState.SHADE, ShadeType.BOTH if holds else ShadeType.VEGETATION)
+    if holds:
+        skyline = _blocker_type(scene, x, y, sun)
+        # The trees do not hold it, so whatever won the full skyline's argmax,
+        # what holds it here is not a tree.
+        return ShadeResult(ShadeState.SHADE, ShadeType.BUILDING if skyline is not None else None)
     return ShadeResult(ShadeState.SUN)
 
 
@@ -300,6 +370,7 @@ def shade_timeline(
     day: date,
     tz: tzinfo | str,
     step_minutes: int = 5,
+    leaves: bool = True,
 ) -> list[ShadeInterval]:
     """Sun/shade intervals across one local calendar day, daylight only.
 
@@ -322,7 +393,7 @@ def shade_timeline(
             current = None
 
     for when, sun in samples:
-        result = is_shaded(scene, x, y, sun)
+        result = is_shaded(scene, x, y, sun, leaves)
         if result.state is ShadeState.NIGHT:
             close(when)
             continue

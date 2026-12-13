@@ -48,12 +48,15 @@ from shade_core.artifacts import (
     BLOCKER_CLASS_FILENAME,
     CANOPY_FILENAME,
     COVERAGE_FILENAME,
+    HORIZON_DECIDUOUS_FILENAME,
+    HORIZON_EVERGREEN_FILENAME,
     HORIZON_FILENAME,
     HORIZON_NOVEG_FILENAME,
     LANDCOVER_FILENAME,
+    LEAF_HABIT_FILENAME,
     load_coverage,
 )
-from shade_core.shade import NO_BLOCKER, Landcover
+from shade_core.shade import NO_BLOCKER, Landcover, LeafHabit
 from shade_core.solar import SunPosition
 from shade_pipeline import strips
 
@@ -280,6 +283,48 @@ def compose_state(
     return state
 
 
+def compose_causes(
+    *,
+    holds: npt.NDArray[np.bool_],
+    trees: npt.NDArray[np.bool_],
+    blocker: npt.NDArray[np.uint8] | None = None,
+    roof: npt.NDArray[np.bool_] | None = None,
+    outside: npt.NDArray[np.bool_] | None = None,
+) -> npt.NDArray[np.uint8]:
+    """Shade state from the causes, the composition since fase 14.
+
+    ``holds`` is "the skyline without trees blocks the sun" (buildings and
+    terrain); ``trees`` is "the trees block it", already resolved for the
+    date: the evergreen columns, the deciduous ones when they have leaves, and
+    the crown overhead when it has them. Shaded is the union, so:
+
+    - both -> ``STATE_SHADE_BOTH``, which now means what its name says;
+    - trees alone -> ``STATE_SHADE_VEGETATION``;
+    - the skyline alone -> ``STATE_SHADE_BUILDING``, or ``STATE_SHADE_OTHER``
+      where the full cube's blocker at the contributing sector is bare ground
+      or nothing (``blocker``, while that cube exists).
+
+    The codes keep their meaning for every consumer that counts them: the
+    route graph still reads VEGETATION and BOTH as "a crown over or behind
+    me". What changed is how much BOTH covers: before, only pixels where a
+    crown won the argmax; now, any pixel both shade.
+    """
+    state = np.zeros(holds.shape, dtype=np.uint8)  # STATE_SUN
+    skyline = holds & ~trees
+    state[skyline] = STATE_SHADE_BUILDING
+    if blocker is not None:
+        state[skyline & ((blocker == Landcover.GROUND) | (blocker == NO_BLOCKER))] = (
+            STATE_SHADE_OTHER
+        )
+    state[holds & trees] = STATE_SHADE_BOTH
+    state[trees & ~holds] = STATE_SHADE_VEGETATION
+    if roof is not None:
+        state[roof] = STATE_OUTSIDE
+    if outside is not None:
+        state[outside] = STATE_OUTSIDE
+    return state
+
+
 def read_npy_rows(path: str | Path, start: int, stop: int) -> npt.NDArray[np.float32]:
     """Rows ``start:stop`` of a 2D C-order ``.npy``, read with a plain file read.
 
@@ -364,6 +409,18 @@ class InstantSources:
                 if noveg_path.exists()
                 else None
             )
+            optional = {
+                name: self._stack.enter_context(rasterio.open(directory / name))
+                for name in (
+                    HORIZON_EVERGREEN_FILENAME,
+                    HORIZON_DECIDUOUS_FILENAME,
+                    LEAF_HABIT_FILENAME,
+                )
+                if (directory / name).exists()
+            }
+            self._evergreen = optional.get(HORIZON_EVERGREEN_FILENAME)
+            self._deciduous = optional.get(HORIZON_DECIDUOUS_FILENAME)
+            self._habit = optional.get(LEAF_HABIT_FILENAME)
             canopy_path = directory / CANOPY_FILENAME
             if not canopy_path.exists():
                 raise FileNotFoundError(
@@ -381,6 +438,8 @@ class InstantSources:
             self._stack.close()
             raise
         self.rows, self.cols = self._horizon.height, self._horizon.width
+        self.by_cause = self._evergreen is not None and self._noveg is not None
+        """Whether these artifacts have the skylines by cause of fase 14."""
         self._elevation_deg = sun.elevation_deg
         # Same sector arithmetic as HorizonGrid.horizon_at: the sun's azimuth
         # falls between sectors `lower` and `upper` (wrapping 360 -> 0).
@@ -448,8 +507,65 @@ class InstantSources:
             margin_noveg = np.where(holds, np.float32(1.0), np.float32(-1.0)).astype(np.float32)
         return margin, margin_noveg, blocker
 
-    def state(self, start: int, stop: int) -> npt.NDArray[np.uint8]:
+    def _below(
+        self, dataset: rasterio.DatasetReader, start: int, stop: int
+    ) -> npt.NDArray[np.bool_]:
+        """Where the sun is below this skyline, for rows ``start:stop``.
+
+        A strong np.float64 on the left, as in :meth:`state`: core compares
+        against ``float(interpolated)``.
+        """
+        lower_q, upper_q = self._flanks(dataset, start, stop)
+        below: npt.NDArray[np.bool_] = np.float64(self._elevation_deg) < self._interpolate(
+            lower_q, upper_q
+        )
+        return below
+
+    def cause_states(
+        self, start: int, stop: int
+    ) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]:
+        """(with leaves, without leaves) state codes for rows ``start:stop``, one read.
+
+        Only for artifacts with skylines by cause (:attr:`by_cause`). Each
+        skyline is interpolated and compared on its own, and the two leaf
+        states differ only in what the deciduous trees contribute: their cast
+        shade and the crown overhead.
+        """
+        assert self._noveg is not None and self._evergreen is not None
+        holds = self._below(self._noveg, start, stop)
+        evergreen = self._below(self._evergreen, start, stop)
+        deciduous = (
+            self._below(self._deciduous, start, stop)
+            if self._deciduous is not None
+            else np.zeros_like(evergreen)
+        )
+        window = Window(0, start, self.cols, stop - start)
+        canopy = self._canopy.read([1], window=window)[0] != 0
+        # A crown is deciduous only if its habit says so: anything else under
+        # the mask, a crown with no recorded habit included, is the declared
+        # default, evergreen.
+        if self._habit is not None:
+            crown_deciduous = canopy & (
+                self._habit.read([1], window=window)[0] == LeafHabit.DECIDUOUS
+            )
+        else:
+            crown_deciduous = np.zeros_like(canopy)
+        crown_evergreen = canopy & ~crown_deciduous
+        lower_q, upper_q = self._flanks(self._horizon, start, stop)
+        blocker_lower, blocker_upper = self._flanks(self._blocker, start, stop)
+        blocker = np.where(lower_q >= upper_q, blocker_lower, blocker_upper)
+        leafless = evergreen | crown_evergreen
+        leafy = leafless | deciduous | crown_deciduous
+        return (
+            compose_causes(holds=holds, trees=leafy, blocker=blocker),
+            compose_causes(holds=holds, trees=leafless, blocker=blocker),
+        )
+
+    def state(self, start: int, stop: int, leaves: bool = True) -> npt.NDArray[np.uint8]:
         """Shade state codes for rows ``start:stop``; see :func:`compute_state_raster`."""
+        if self.by_cause:
+            leafy, leafless = self.cause_states(start, stop)
+            return leafy if leaves else leafless
         lower_q, upper_q = self._flanks(self._horizon, start, stop)
         # The comparison promotes to float64 via a *strong* np.float64 scalar:
         # core compares against float(interpolated), and a weak python float
@@ -516,7 +632,11 @@ def read_shade_fields(
 
 
 def compute_state_raster(
-    artifact_dir: str | Path, sun: SunPosition, *, strip_rows: int | None = None
+    artifact_dir: str | Path,
+    sun: SunPosition,
+    *,
+    leaves: bool = True,
+    strip_rows: int | None = None,
 ) -> npt.NDArray[np.uint8]:
     """Shade state code per pixel of a city's artifacts under a given sun.
 
@@ -529,7 +649,9 @@ def compute_state_raster(
     every pixel would be NIGHT.
 
     Artifacts without ``horizon_noveg.tif`` fall back to the pre-decomposition
-    states, which is exactly what they encoded.
+    states, which is exactly what they encoded. Artifacts with the skylines by
+    cause (fase 14) compose by cause instead (:func:`compose_causes`), with
+    or without ``leaves`` on the deciduous trees; older ones ignore it.
 
     Computed a strip of rows at a time into the one array it returns (1 B per
     pixel), so the peak is the result plus one strip and not the ~26 B per
@@ -544,5 +666,27 @@ def compute_state_raster(
         height = strip_rows or strips.strip_rows(sources.rows, sources.cols)
         state = np.empty((sources.rows, sources.cols), dtype=np.uint8)
         for start, stop in strips.strip_spans(sources.rows, height):
-            state[start:stop] = sources.state(start, stop)
+            state[start:stop] = sources.state(start, stop, leaves)
     return state
+
+
+def compute_state_rasters(
+    artifact_dir: str | Path, sun: SunPosition, *, strip_rows: int | None = None
+) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]:
+    """(with leaves, without leaves): both states of an instant from one read.
+
+    What the route graph wants (it keeps both): the skylines are read and
+    interpolated once and only the composition runs twice. For artifacts
+    without skylines by cause the two are the same array's copy.
+    """
+    with block_cache_env(), InstantSources(artifact_dir, sun) as sources:
+        height = strip_rows or strips.strip_rows(sources.rows, sources.cols)
+        leafy = np.empty((sources.rows, sources.cols), dtype=np.uint8)
+        leafless = np.empty_like(leafy)
+        for start, stop in strips.strip_spans(sources.rows, height):
+            if sources.by_cause:
+                leafy[start:stop], leafless[start:stop] = sources.cause_states(start, stop)
+            else:
+                leafy[start:stop] = sources.state(start, stop)
+                leafless[start:stop] = leafy[start:stop]
+    return leafy, leafless

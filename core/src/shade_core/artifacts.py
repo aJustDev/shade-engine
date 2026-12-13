@@ -278,7 +278,9 @@ def load_scene(artifact_dir: str | Path) -> ShadeScene:
     speckle sieve (params recorded as COG tags; see shade_pipeline.canopy).
 
     ``horizon_noveg.tif`` is optional: artifacts built before it existed load
-    fine and simply never report :attr:`ShadeType.BOTH`.
+    fine and simply never report :attr:`ShadeType.BOTH`. So are the skylines
+    by leaf habit and ``leaf_habit.tif`` (fase 14): without them the scene
+    answers the way it did before.
     """
     directory = Path(artifact_dir)
     metadata = load_metadata(directory)
@@ -299,6 +301,22 @@ def load_scene(artifact_dir: str | Path) -> ShadeScene:
                 f"{noveg_path}: georeference does not match {HORIZON_FILENAME}; "
                 "mixed artifact versions?"
             )
+    by_habit: dict[str, HorizonGrid | None] = {}
+    for key, name in (
+        ("evergreen", HORIZON_EVERGREEN_FILENAME),
+        ("deciduous", HORIZON_DECIDUOUS_FILENAME),
+    ):
+        path = directory / name
+        by_habit[key] = load_horizon(path) if path.exists() else None
+        grid = by_habit[key]
+        if grid is not None and (grid.resolution_m, grid.origin) != georef:
+            raise ValueError(
+                f"{path}: georeference does not match {HORIZON_FILENAME}; mixed artifact versions?"
+            )
+    habit_path = directory / LEAF_HABIT_FILENAME
+    leaf_habit = (
+        _read_single_band(habit_path, georef).astype(np.uint8) if habit_path.exists() else None
+    )
     return ShadeScene(
         horizon=horizon,
         landcover=landcover,
@@ -308,6 +326,9 @@ def load_scene(artifact_dir: str | Path) -> ShadeScene:
         sector_classes=sector_classes.astype(np.uint8),
         horizon_noveg=horizon_noveg,
         observer_height_m=metadata.horizon.observer_height_m,
+        horizon_evergreen=by_habit["evergreen"],
+        horizon_deciduous=by_habit["deciduous"],
+        leaf_habit=leaf_habit,
     )
 
 

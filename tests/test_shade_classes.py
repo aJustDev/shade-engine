@@ -14,8 +14,10 @@ import pytest
 import synthetic
 from shade_core.horizon import HorizonGrid
 from shade_core.shade import (
+    NO_BLOCKER,
     OPAQUE_CANOPY_CAVEAT,
     Landcover,
+    LeafHabit,
     ShadeScene,
     ShadeState,
     ShadeType,
@@ -87,6 +89,69 @@ def test_under_canopy_inside_a_shadow_is_both() -> None:
 def test_under_canopy_in_the_open_is_vegetation() -> None:
     result = is_shaded(_crown_scene(0.0, 0.0, canopy=True), *POINT, MIDDAY)
     assert result.shade_type is ShadeType.VEGETATION
+
+
+def _cause_scene(
+    *,
+    noveg: float,
+    evergreen: float,
+    deciduous: float | None = None,
+    crown: int | None = None,
+    blocker: int = Landcover.BUILDING,
+) -> ShadeScene:
+    """A pixel answered by cause (fase 14): one flat skyline per obstacle class.
+
+    ``crown`` puts the pixel under a crown of that :class:`LeafHabit`.
+    """
+    return ShadeScene(
+        horizon=_flat_grid(max(noveg, evergreen, deciduous or 0.0)),
+        sector_classes=np.full((64, 3, 3), blocker, dtype=np.uint8),
+        canopy=np.full((3, 3), crown is not None, dtype=np.bool_),
+        horizon_noveg=_flat_grid(noveg),
+        horizon_evergreen=_flat_grid(evergreen),
+        horizon_deciduous=None if deciduous is None else _flat_grid(deciduous),
+        leaf_habit=np.full((3, 3), crown or LeafHabit.NONE, dtype=np.uint8),
+    )
+
+
+def test_by_cause_trees_and_skyline_together_are_both() -> None:
+    result = is_shaded(_cause_scene(noveg=40.0, evergreen=35.0), *POINT, MIDDAY)
+    assert (result.state, result.shade_type) == (ShadeState.SHADE, ShadeType.BOTH)
+
+
+def test_by_cause_a_tree_lower_than_the_wall_still_counts() -> None:
+    """What the trees layer lost until fase 14: the argmax would name the wall."""
+    scene = _cause_scene(noveg=60.0, evergreen=31.0)
+    assert is_shaded(scene, *POINT, MIDDAY).shade_type is ShadeType.BOTH
+
+
+def test_by_cause_trees_alone_are_vegetation_and_a_skyline_alone_is_its_blocker() -> None:
+    trees = is_shaded(_cause_scene(noveg=10.0, evergreen=35.0), *POINT, MIDDAY)
+    assert trees.shade_type is ShadeType.VEGETATION
+    wall = is_shaded(_cause_scene(noveg=40.0, evergreen=10.0), *POINT, MIDDAY)
+    assert wall.shade_type is ShadeType.BUILDING
+    hill = is_shaded(_cause_scene(noveg=40.0, evergreen=10.0, blocker=NO_BLOCKER), *POINT, MIDDAY)
+    assert (hill.state, hill.shade_type) == (ShadeState.SHADE, None), "terrain, untyped"
+
+
+def test_by_cause_a_deciduous_skyline_needs_leaves() -> None:
+    scene = _cause_scene(noveg=10.0, evergreen=10.0, deciduous=35.0)
+    assert is_shaded(scene, *POINT, MIDDAY, leaves=True).shade_type is ShadeType.VEGETATION
+    assert is_shaded(scene, *POINT, MIDDAY, leaves=False).state is ShadeState.SUN
+
+
+def test_by_cause_a_bare_deciduous_crown_lets_the_sun_through() -> None:
+    deciduous = _cause_scene(noveg=10.0, evergreen=10.0, crown=LeafHabit.DECIDUOUS)
+    assert is_shaded(deciduous, *POINT, MIDDAY, leaves=True).shade_type is ShadeType.VEGETATION
+    assert is_shaded(deciduous, *POINT, MIDDAY, leaves=False).state is ShadeState.SUN
+    evergreen = _cause_scene(noveg=10.0, evergreen=10.0, crown=LeafHabit.EVERGREEN)
+    assert is_shaded(evergreen, *POINT, MIDDAY, leaves=False).shade_type is ShadeType.VEGETATION
+
+
+def test_by_cause_a_crown_with_no_recorded_habit_is_evergreen() -> None:
+    scene = _cause_scene(noveg=10.0, evergreen=10.0, crown=LeafHabit.NONE)
+    scene = ShadeScene(**{**scene.__dict__, "canopy": np.ones((3, 3), dtype=np.bool_)})
+    assert is_shaded(scene, *POINT, MIDDAY, leaves=False).shade_type is ShadeType.VEGETATION
 
 
 def test_the_opaque_canopy_caveat_rides_on_vegetation_shade() -> None:

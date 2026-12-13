@@ -150,3 +150,60 @@ def test_an_inventory_glob_that_matches_nothing_fails_the_build(tmp_path: Path) 
     )
     with pytest.raises(FileNotFoundError, match="nothing matches"):
         build_city(config, LocalDirectory(tmp_path / "lidar"), tmp_path / "data")
+
+
+@pytest.mark.parametrize("hour", [9, 13, 17])
+def test_the_raster_and_the_point_engine_agree_with_and_without_leaves(
+    grove_city: Path, hour: int
+) -> None:
+    """Pixel by pixel, both leaf states, except exact float ties on any skyline."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from shade_core.shade import ShadeState, ShadeType, is_shaded
+    from shade_core.solar import sun_position
+    from shade_pipeline.shade_raster import (
+        STATE_SHADE_BOTH,
+        STATE_SHADE_BUILDING,
+        STATE_SHADE_OTHER,
+        STATE_SHADE_VEGETATION,
+        STATE_SUN,
+        compute_state_rasters,
+    )
+
+    codes = {
+        (ShadeState.SUN, None): STATE_SUN,
+        (ShadeState.SHADE, ShadeType.BUILDING): STATE_SHADE_BUILDING,
+        (ShadeState.SHADE, ShadeType.VEGETATION): STATE_SHADE_VEGETATION,
+        (ShadeState.SHADE, ShadeType.BOTH): STATE_SHADE_BOTH,
+        (ShadeState.SHADE, None): STATE_SHADE_OTHER,
+    }
+    sun = sun_position(
+        37.88, -4.78, datetime(2026, 12, 21, hour, 0, tzinfo=ZoneInfo("Europe/Madrid"))
+    )
+    leafy, leafless = compute_state_rasters(grove_city, sun)
+    assert (leafy != leafless).any(), "the deciduous crown has to make a difference"
+    scene = artifacts.load_scene(grove_city)
+    metadata = load_metadata(grove_city)
+    min_x, _, _, max_y = metadata.bbox
+    skylines = [
+        grid
+        for grid in (scene.horizon_noveg, scene.horizon_evergreen, scene.horizon_deciduous)
+        if grid is not None
+    ]
+    mismatches = []
+    rows, cols = leafy.shape
+    for row in range(rows):
+        for col in range(cols):
+            x, y = min_x + col + 0.5, max_y - row - 0.5
+            if any(
+                abs(sun.elevation_deg - grid.horizon_at(x, y, sun.azimuth_deg)) < 1e-6
+                for grid in skylines
+            ):
+                continue
+            for leaves, state in ((True, leafy), (False, leafless)):
+                result = is_shaded(scene, x, y, sun, leaves)
+                expected = codes[(result.state, result.shade_type)]
+                if int(state[row, col]) != expected:
+                    mismatches.append((row, col, leaves, expected, int(state[row, col])))
+    assert not mismatches, mismatches[:10]
