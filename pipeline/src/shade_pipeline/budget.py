@@ -160,7 +160,9 @@ def cpu_budget() -> int:
     return len(os.sched_getaffinity(0))
 
 
-def estimate_sweep_worker_bytes(sectors: int, tile_size: int, pad_px: int) -> int:
+def estimate_sweep_worker_bytes(
+    sectors: int, tile_size: int, pad_px: int, *, habit_cubes: int = 0
+) -> int:
     """Peak memory of one horizon-sweep worker, deliberately over-estimated.
 
     Three terms, each an allocation in the tile's call tree: the three uint8
@@ -178,11 +180,16 @@ def estimate_sweep_worker_bytes(sectors: int, tile_size: int, pad_px: int) -> in
     the 87 MiB [[ADR-018]] recorded: the kernel has gained an accumulator and a
     whole cube since (ADR-017), so the two numbers do not measure the same
     sweep.
+
+    ``habit_cubes`` counts the horizons by leaf habit (fase 14: evergreen, and
+    deciduous when there is any), each one more output cube, one more float32
+    surface of the padded window and one more accumulator with its
+    temporary.
     """
     window = tile_size + 2 * pad_px
-    cubes = 3 * sectors * tile_size * tile_size
-    surfaces = 2 * window * window * 4
-    working = 12 * tile_size * tile_size * 4
+    cubes = (3 + habit_cubes) * sectors * tile_size * tile_size
+    surfaces = (2 + habit_cubes) * window * window * 4
+    working = (12 + 2 * habit_cubes) * tile_size * tile_size * 4
     in_flight = cubes  # the copy the parent holds while filing it away
     return cubes + surfaces + working + in_flight
 

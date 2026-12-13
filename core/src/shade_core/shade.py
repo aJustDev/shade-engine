@@ -51,6 +51,19 @@ class Landcover(IntEnum):
     BUILDING = 2
 
 
+class LeafHabit(IntEnum):
+    """Whether a vegetation cell keeps its leaves all year (``leaf_habit.tif``, uint8).
+
+    ``NONE`` is every cell that is not vegetation. See
+    ``shade_pipeline.leafhabit`` for where the habit comes from and
+    ``shade-docs: learning/habito-foliar-y-fenologia.md`` for what it means.
+    """
+
+    NONE = 0
+    EVERGREEN = 1
+    DECIDUOUS = 2
+
+
 NO_BLOCKER: Final = 255
 """Sector-class value meaning open sky: nothing raises this sector's horizon."""
 

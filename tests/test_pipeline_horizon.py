@@ -221,7 +221,7 @@ def test_dead_worker_fails_the_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
     is pickled by qualified name and has to stay the real function. ``fork``
     hands the patched module straight to the children.
     """
-    monkeypatch.setattr(horizon_module, "quantized_horizon_block", _suicidal_block)
+    monkeypatch.setattr(horizon_module, "quantized_horizon_cubes", _suicidal_block)
     dsm, dtm = synthetic.cube_scene()
     params = HorizonParams(max_distance_m=20.0, tile_size=48, workers=2)
     with pytest.raises(RuntimeError, match="worker died"):
@@ -247,7 +247,7 @@ def test_the_parallel_sweep_lets_go_of_written_tiles(monkeypatch: pytest.MonkeyP
         for tile in original(jobs, workers):
             gc.collect()
             retained.append(sum(ref() is not None for ref in alive))
-            alive.append(weakref.ref(tile[1]))
+            alive.append(weakref.ref(tile[1].angles_q))
             yield tile
 
     monkeypatch.setattr(horizon_module, "_sweep_parallel", watched)

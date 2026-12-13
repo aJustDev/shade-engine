@@ -109,6 +109,18 @@ covered px, 71.4 MiB written): 7% high, which is the direction a plan wants.
 """
 
 
+def sweep_cube_count(config: CityConfig) -> int:
+    """How many horizon cubes a build of this city sweeps into scratch.
+
+    The full one, the blocker classes and the vegetation-free one since
+    ADR-017; the evergreen tree columns for every city since fase 14 (a city
+    with no inventory is all evergreen); and the deciduous ones when the city
+    declares a leaf habit inventory, which is a guess before the build: the
+    sweep skips that cube if no cell turns out deciduous.
+    """
+    return 4 + (1 if config.leaf_habit is not None else 0)
+
+
 class AreaError(ValueError):
     """The drawn geometry cannot serve as a computation area; the message says why."""
 
@@ -177,6 +189,7 @@ class AreaPlan:
     tiles_worker_bytes: int
     tiles_workers_fit: int | None
     scratch_bytes: int
+    scratch_cubes: int
     lidar: LidarNeed
     cache_dir: Path
     area_path: Path
@@ -433,7 +446,10 @@ def plan_area(
     # one that ends up in metadata.json rather than an approximation of it.
     covered_px = int(coverage_mask(area.projected, bbox, resolution).sum())
     pad = buffer_pixels(config.horizon_max_distance_m, resolution)
-    sweep_bytes = estimate_sweep_worker_bytes(config.horizon_sectors, tile_size, pad)
+    cubes = sweep_cube_count(config)
+    sweep_bytes = estimate_sweep_worker_bytes(
+        config.horizon_sectors, tile_size, pad, habit_cubes=cubes - 3
+    )
     tiles_bytes = estimate_tiles_worker_bytes(rows, cols)
     return AreaPlan(
         city_id=config.id,
@@ -451,7 +467,8 @@ def plan_area(
         sweep_workers_fit=workers_that_fit(sweep_bytes),
         tiles_worker_bytes=tiles_bytes,
         tiles_workers_fit=workers_that_fit(tiles_bytes),
-        scratch_bytes=3 * config.horizon_sectors * rows * cols,
+        scratch_bytes=cubes * config.horizon_sectors * rows * cols,
+        scratch_cubes=cubes,
         lidar=lidar_needs(
             bbox,
             pad * resolution,
@@ -539,7 +556,7 @@ def format_plan(plan: AreaPlan, config: CityConfig) -> str:
         "",
         "disk",
         f"  scratch {format_bytes(plan.scratch_bytes)} "
-        f"(3 cubes of {config.horizon_sectors} x {plan.rows} x {plan.cols})",
+        f"({plan.scratch_cubes} cubes of {config.horizon_sectors} x {plan.rows} x {plan.cols})",
         f"  artifacts about "
         f"{format_bytes(ARTIFACT_BYTES_PER_COVERED_PIXEL * plan.covered_px)} (estimate)",
         "",

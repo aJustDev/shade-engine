@@ -90,7 +90,7 @@ import numpy as np
 import numpy.typing as npt
 
 from shade_core.raycast import ray_cells
-from shade_core.shade import NO_BLOCKER, Landcover
+from shade_core.shade import NO_BLOCKER, Landcover, LeafHabit
 from shade_pipeline.budget import (
     check_worker_budget,
     cpu_budget,
@@ -108,12 +108,14 @@ __all__ = [
     "NO_BLOCKER",
     "HorizonParams",
     "HorizonResult",
+    "SweptCubes",
     "compute_horizon_block",
     "compute_horizon_tiled",
     "height_datum",
     "iter_horizon_sectors",
     "quantize_angles",
     "quantized_horizon_block",
+    "quantized_horizon_cubes",
     "sector_offsets",
     "tile_jobs",
 ]
@@ -121,7 +123,50 @@ __all__ = [
 Window = tuple[int, int, int, int]
 """A (row0, row1, col0, col1) rectangle in array coordinates."""
 
-SweptTile = tuple[Window, npt.NDArray[np.uint8], npt.NDArray[np.uint8], npt.NDArray[np.uint8]]
+U8Cube = npt.NDArray[np.uint8]
+
+
+@dataclass(frozen=True)
+class SweptCubes:
+    """The quantized cubes of one sweep, shape (sectors, rows, cols) each.
+
+    The first three are the ones every build has made since ADR-017: the full
+    horizon, the class of what raised each sector, and the horizon with the
+    vegetation felled. The two by leaf habit (fase 14) only exist when the
+    sweep was given a habit raster, and the deciduous one only when there is
+    a deciduous cell in reach:
+
+    - ``angles_evergreen_q``: the horizon of the evergreen tree columns alone,
+      every other cell out of the sweep;
+    - ``angles_deciduous_q``: the same for the deciduous ones.
+
+    By construction the full horizon is their maximum, sector by sector and
+    bit for bit: ``max(noveg, evergreen, deciduous)``. In every cell the DSM
+    is the highest of the three surfaces (the vegetation-free one lowers a
+    crown to the DTM, never raises anything), the same float32 heights go
+    through the same expression, and arctan, the floor at 0 and the rounding
+    are all monotone.
+    """
+
+    angles_q: U8Cube
+    blocker: U8Cube
+    angles_noveg_q: U8Cube
+    angles_evergreen_q: U8Cube | None = None
+    angles_deciduous_q: U8Cube | None = None
+
+
+@dataclass(frozen=True)
+class _SectorPlanes:
+    """One sector of every horizon, unquantized."""
+
+    angles: npt.NDArray[np.float32]
+    blocker: npt.NDArray[np.uint8]
+    angles_noveg: npt.NDArray[np.float32]
+    angles_evergreen: npt.NDArray[np.float32] | None
+    angles_deciduous: npt.NDArray[np.float32] | None
+
+
+SweptTile = tuple[Window, SweptCubes]
 """One finished tile travelling back to the writer: where it goes, then the cubes."""
 
 
@@ -147,6 +192,9 @@ class HorizonResult:
 
     ``angles_noveg_q`` is the same horizon over a surface with vegetation
     lowered to the terrain: the sky as it would be with no trees.
+    ``angles_evergreen_q`` and ``angles_deciduous_q`` are the horizons of the
+    tree columns of each leaf habit alone (see :class:`SweptCubes`); None when
+    the sweep had no habit raster, or no deciduous cell for the second.
 
     ``height_datum_m`` is the elevation the sweep subtracted before computing
     (see :func:`height_datum`). It travels out so the build can record it: a
@@ -157,6 +205,8 @@ class HorizonResult:
     blocker_class: npt.NDArray[np.uint8]
     angles_noveg_q: npt.NDArray[np.uint8]
     height_datum_m: float = 0.0
+    angles_evergreen_q: npt.NDArray[np.uint8] | None = None
+    angles_deciduous_q: npt.NDArray[np.uint8] | None = None
 
 
 def height_datum(dtm: npt.NDArray[np.floating]) -> float:
@@ -227,7 +277,9 @@ def iter_horizon_sectors(
 
     Yields (angles, blocker classes, vegetation-free angles) for sector k as
     single planes rather than accumulating cubes, so a consumer that only
-    wants the quantized result never holds a float32 cube at all.
+    wants the quantized result never holds a float32 cube at all. The horizons
+    by leaf habit are :func:`quantized_horizon_cubes`' business; this is the
+    three-cube view every test and bench before fase 14 was written against.
 
     ``height_datum_m`` is subtracted from every height first; it defaults to 0
     and a block never picks its own, because a per-tile datum would make the
@@ -236,6 +288,36 @@ def iter_horizon_sectors(
 
     Samples come from anywhere in the given arrays; the caller is responsible
     for passing enough surrounding context (see the tiled driver).
+    """
+    for planes in _iter_sector_planes(
+        dsm, dtm, landcover, None, resolution_m, params, inner, height_datum_m
+    ):
+        yield planes.angles, planes.blocker, planes.angles_noveg
+
+
+def _iter_sector_planes(
+    dsm: npt.NDArray[np.floating],
+    dtm: npt.NDArray[np.floating],
+    landcover: npt.NDArray[np.uint8],
+    habit: npt.NDArray[np.uint8] | None,
+    resolution_m: float,
+    params: HorizonParams,
+    inner: Window,
+    height_datum_m: float,
+) -> Iterator[_SectorPlanes]:
+    """The sweep itself: every horizon, one sector at a time.
+
+    With ``habit`` (a :class:`~shade_core.shade.LeafHabit` raster over the
+    same window as ``dsm``) it keeps two more accumulators, one per habit,
+    over surfaces where only that habit's vegetation cells exist and every
+    other cell is ``-inf``: ``(-inf - z) / d`` is ``-inf``, which never wins a
+    maximum, and an accumulator nothing raised ends at ``-inf`` and its angle
+    at the floor of 0. The deciduous one is skipped when the window holds no
+    deciduous cell, which is exact: it would end at 0 everywhere anyway.
+
+    Tree columns alone, and not trees on the terrain, on purpose: the shade of
+    a hillside is never the trees' shade. It stays in the vegetation-free
+    horizon, with the buildings.
     """
     row0, row1, col0, col1 = inner
     rows, cols = dsm.shape
@@ -256,11 +338,36 @@ def iter_horizon_sectors(
     surface_noveg_z = (
         np.where(landcover == Landcover.VEGETATION, dtm, dsm).astype(np.float32, copy=False) - datum
     )
+    # The same float32 heights as surface_z, so the identity with the full
+    # horizon is exact; everything else drops out of the sweep.
+    minus_inf = np.float32(-np.inf)
+    surface_evergreen_z: npt.NDArray[np.float32] | None = None
+    surface_deciduous_z: npt.NDArray[np.float32] | None = None
+    if habit is not None:
+        surface_evergreen_z = np.where(habit == LeafHabit.EVERGREEN, surface_z, minus_inf)
+        if (habit == LeafHabit.DECIDUOUS).any():
+            surface_deciduous_z = np.where(habit == LeafHabit.DECIDUOUS, surface_z, minus_inf)
+
+    def to_degrees(tangent: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+        # One arctan per sector, on the accumulated tangent. -inf (no sample in
+        # range, or nothing of that kind) lands on -90 and the floor at 0
+        # absorbs it.
+        return np.maximum(np.degrees(np.arctan(tangent)), 0.0).astype(np.float32)
 
     for k in range(params.sectors):
         best_slope = np.full((height, width), -np.inf, dtype=np.float32)
         best_class = np.full((height, width), NO_BLOCKER, dtype=np.uint8)
         best_slope_noveg = np.full((height, width), -np.inf, dtype=np.float32)
+        best_evergreen = (
+            None
+            if surface_evergreen_z is None
+            else np.full((height, width), -np.inf, dtype=np.float32)
+        )
+        best_deciduous = (
+            None
+            if surface_deciduous_z is None
+            else np.full((height, width), -np.inf, dtype=np.float32)
+        )
         for d_row, d_col, distance in sector_offsets(k, params, resolution_m):
             # Target pixel (i, j) samples array cell (row0 + i + d_row, ...);
             # clamp to the sub-rectangle of targets whose sample is in range.
@@ -284,14 +391,26 @@ def iter_horizon_sectors(
                 (surface_noveg_z[src] - observer_z[sub]) / distance,
                 out=best_slope_noveg[sub],
             )
+            if best_evergreen is not None and surface_evergreen_z is not None:
+                np.maximum(
+                    best_evergreen[sub],
+                    (surface_evergreen_z[src] - observer_z[sub]) / distance,
+                    out=best_evergreen[sub],
+                )
+            if best_deciduous is not None and surface_deciduous_z is not None:
+                np.maximum(
+                    best_deciduous[sub],
+                    (surface_deciduous_z[src] - observer_z[sub]) / distance,
+                    out=best_deciduous[sub],
+                )
         # Sign survives arctan, so a non-positive tangent is a non-positive angle.
         best_class[best_slope <= 0.0] = NO_BLOCKER
-        # One arctan per sector, on the accumulated tangent. -inf (no sample in
-        # range) lands on -90 and the floor at 0 absorbs it.
-        yield (
-            np.maximum(np.degrees(np.arctan(best_slope)), 0.0).astype(np.float32),
-            best_class,
-            np.maximum(np.degrees(np.arctan(best_slope_noveg)), 0.0).astype(np.float32),
+        yield _SectorPlanes(
+            angles=to_degrees(best_slope),
+            blocker=best_class,
+            angles_noveg=to_degrees(best_slope_noveg),
+            angles_evergreen=None if best_evergreen is None else to_degrees(best_evergreen),
+            angles_deciduous=None if best_deciduous is None else to_degrees(best_deciduous),
         )
 
 
@@ -335,19 +454,53 @@ def quantized_horizon_block(
 
     Identical to quantizing :func:`compute_horizon_block`'s output (a test
     pins that), at a quarter of the peak memory because no float32 cube ever
-    exists. This is what the sweep and its workers call.
+    exists. The three-cube view of :func:`quantized_horizon_cubes`.
+    """
+    cubes = quantized_horizon_cubes(
+        dsm, dtm, landcover, None, resolution_m, params, inner, height_datum_m
+    )
+    return cubes.angles_q, cubes.blocker, cubes.angles_noveg_q
+
+
+def quantized_horizon_cubes(
+    dsm: npt.NDArray[np.floating],
+    dtm: npt.NDArray[np.floating],
+    landcover: npt.NDArray[np.uint8],
+    habit: npt.NDArray[np.uint8] | None,
+    resolution_m: float,
+    params: HorizonParams,
+    inner: Window,
+    height_datum_m: float = 0.0,
+) -> SweptCubes:
+    """Every cube of a block, quantized sector by sector; what the sweep calls.
+
+    ``habit`` is the leaf habit over the same window as ``dsm``; without it
+    there are no cubes by habit, and the other three come out exactly as they
+    did before fase 14.
     """
     row0, row1, col0, col1 = inner
     shape = (params.sectors, row1 - row0, col1 - col0)
     angles_q = np.empty(shape, dtype=np.uint8)
     blocker = np.empty(shape, dtype=np.uint8)
     angles_noveg_q = np.empty(shape, dtype=np.uint8)
-    sectors = iter_horizon_sectors(dsm, dtm, landcover, resolution_m, params, inner, height_datum_m)
-    for k, (sector_angles, sector_blocker, sector_noveg) in enumerate(sectors):
-        angles_q[k] = quantize_angles(sector_angles)
-        blocker[k] = sector_blocker
-        angles_noveg_q[k] = quantize_angles(sector_noveg)
-    return angles_q, blocker, angles_noveg_q
+    evergreen_q: U8Cube | None = None
+    deciduous_q: U8Cube | None = None
+    sectors = _iter_sector_planes(
+        dsm, dtm, landcover, habit, resolution_m, params, inner, height_datum_m
+    )
+    for k, planes in enumerate(sectors):
+        angles_q[k] = quantize_angles(planes.angles)
+        blocker[k] = planes.blocker
+        angles_noveg_q[k] = quantize_angles(planes.angles_noveg)
+        if planes.angles_evergreen is not None:
+            if evergreen_q is None:
+                evergreen_q = np.empty(shape, dtype=np.uint8)
+            evergreen_q[k] = quantize_angles(planes.angles_evergreen)
+        if planes.angles_deciduous is not None:
+            if deciduous_q is None:
+                deciduous_q = np.empty(shape, dtype=np.uint8)
+            deciduous_q[k] = quantize_angles(planes.angles_deciduous)
+    return SweptCubes(angles_q, blocker, angles_noveg_q, evergreen_q, deciduous_q)
 
 
 @dataclass(frozen=True)
@@ -369,6 +522,7 @@ class _SweepState:
     inner: Window
     coverage: npt.NDArray[np.bool_] | None
     height_datum_m: float
+    habit: npt.NDArray[np.uint8] | None = None
 
 
 _SWEEP: _SweepState | None = None
@@ -422,10 +576,11 @@ def _sweep_tile(job: Window) -> SweptTile:
     rows, cols = state.dsm.shape
     p0, p1 = max(0, t0 - state.pad), min(rows, t1 + state.pad)
     q0, q1 = max(0, u0 - state.pad), min(cols, u1 + state.pad)
-    angles_q, blocker, angles_noveg_q = quantized_horizon_block(
+    cubes = quantized_horizon_cubes(
         state.dsm[p0:p1, q0:q1],
         state.dtm[p0:p1, q0:q1],
         state.landcover[p0:p1, q0:q1],
+        None if state.habit is None else state.habit[p0:p1, q0:q1],
         state.resolution_m,
         state.params,
         (t0 - p0, t1 - p0, u0 - q0, u1 - q0),
@@ -434,10 +589,16 @@ def _sweep_tile(job: Window) -> SweptTile:
     covered = _tile_coverage(state, job)
     if covered is not None and not covered.all():
         outside = ~covered
-        angles_q[:, outside] = 0
-        angles_noveg_q[:, outside] = 0
-        blocker[:, outside] = NO_BLOCKER
-    return job, angles_q, blocker, angles_noveg_q
+        for angles in (
+            cubes.angles_q,
+            cubes.angles_noveg_q,
+            cubes.angles_evergreen_q,
+            cubes.angles_deciduous_q,
+        ):
+            if angles is not None:
+                angles[:, outside] = 0
+        cubes.blocker[:, outside] = NO_BLOCKER
+    return job, cubes
 
 
 def _sweep_parallel(jobs: list[Window], workers: int) -> Generator[SweptTile]:
@@ -484,6 +645,7 @@ def compute_horizon_tiled(
     coverage: npt.NDArray[np.bool_] | None = None,
     scratch_dir: Path | None = None,
     height_datum_m: float | None = None,
+    habit: npt.NDArray[np.uint8] | None = None,
     progress: Callable[[str], None] | None = None,
     events: EventSink | None = None,
 ) -> HorizonResult:
@@ -519,6 +681,12 @@ def compute_horizon_tiled(
     Deriving it here and not per tile is what keeps the output independent of
     ``tile_size``; it comes back in the result so the build can record it,
     because a cube is only reproducible alongside its datum.
+
+    ``habit`` (the leaf habit over the same window as ``dsm``) adds the cubes
+    by habit of :class:`SweptCubes`: the evergreen one always, the deciduous
+    one when some cell of the window is deciduous. A tile with no deciduous
+    cell in reach skips that accumulator and files zeros, which is what it
+    would have computed.
     """
     rows, cols = dsm.shape
     if inner is None:
@@ -528,7 +696,14 @@ def compute_horizon_tiled(
         height_datum_m = height_datum(dtm)
     pad = buffer_pixels(params.max_distance_m, resolution_m)
     workers = max(1, params.workers)
-    per_worker = estimate_sweep_worker_bytes(params.sectors, params.tile_size, pad)
+    with_evergreen = habit is not None
+    with_deciduous = habit is not None and bool((habit == LeafHabit.DECIDUOUS).any())
+    per_worker = estimate_sweep_worker_bytes(
+        params.sectors,
+        params.tile_size,
+        pad,
+        habit_cubes=int(with_evergreen) + int(with_deciduous),
+    )
     if workers > 1:
         # Before the pool exists, never after: an OOM at hour 9 of 12 is the
         # worst possible ending.
@@ -537,16 +712,18 @@ def compute_horizon_tiled(
         warn_if_serial_is_tight(per_worker, progress, hint="a smaller --tile-size")
 
     shape = (params.sectors, row1 - row0, col1 - col0)
-    if scratch_dir is None:
-        angles_q = np.empty(shape, dtype=np.uint8)
-        blocker = np.empty(shape, dtype=np.uint8)
-        angles_noveg_q = np.empty(shape, dtype=np.uint8)
-    else:
-        angles_q = np.memmap(scratch_dir / "angles_q.u8", dtype=np.uint8, mode="w+", shape=shape)
-        blocker = np.memmap(scratch_dir / "blocker.u8", dtype=np.uint8, mode="w+", shape=shape)
-        angles_noveg_q = np.memmap(
-            scratch_dir / "angles_noveg_q.u8", dtype=np.uint8, mode="w+", shape=shape
-        )
+
+    def cube(name: str) -> U8Cube:
+        if scratch_dir is None:
+            return np.empty(shape, dtype=np.uint8)
+        return np.memmap(scratch_dir / f"{name}.u8", dtype=np.uint8, mode="w+", shape=shape)
+
+    angles_q = cube("angles_q")
+    blocker = cube("blocker")
+    angles_noveg_q = cube("angles_noveg_q")
+    evergreen_q = cube("angles_evergreen_q") if with_evergreen else None
+    deciduous_q = cube("angles_deciduous_q") if with_deciduous else None
+    habit_cubes = [c for c in (evergreen_q, deciduous_q) if c is not None]
     jobs = tile_jobs(inner, params.tile_size)
     outside: list[Window] = []
     if coverage is not None:
@@ -567,6 +744,8 @@ def compute_horizon_tiled(
             out = (slice(None), slice(t0 - row0, t1 - row0), slice(u0 - col0, u1 - col0))
             angles_q[out] = 0
             angles_noveg_q[out] = 0
+            for habit_cube in habit_cubes:
+                habit_cube[out] = 0
             blocker[out] = NO_BLOCKER
         if not jobs:
             raise ValueError("the computation area covers no pixel of this city's bbox")
@@ -581,7 +760,7 @@ def compute_horizon_tiled(
             )
     sweep_start = time.monotonic()
     state = _SweepState(
-        dsm, dtm, landcover, resolution_m, params, pad, inner, coverage, height_datum_m
+        dsm, dtm, landcover, resolution_m, params, pad, inner, coverage, height_datum_m, habit
     )
     # Both producers are closeable generators, so `closing` tears the pool down
     # at a known point instead of whenever the collector gets round to it.
@@ -589,12 +768,18 @@ def compute_horizon_tiled(
         (_sweep_tile(job) for job in jobs) if workers == 1 else _sweep_parallel(jobs, workers)
     )
     with _sweep_state(state), closing(producer) as results:
-        for done, (job, tile_angles_q, tile_blocker, tile_noveg_q) in enumerate(results, start=1):
+        for done, (job, tile) in enumerate(results, start=1):
             t0, t1, u0, u1 = job
             out = (slice(None), slice(t0 - row0, t1 - row0), slice(u0 - col0, u1 - col0))
-            angles_q[out] = tile_angles_q
-            blocker[out] = tile_blocker
-            angles_noveg_q[out] = tile_noveg_q
+            angles_q[out] = tile.angles_q
+            blocker[out] = tile.blocker
+            angles_noveg_q[out] = tile.angles_noveg_q
+            if evergreen_q is not None:
+                assert tile.angles_evergreen_q is not None
+                evergreen_q[out] = tile.angles_evergreen_q
+            if deciduous_q is not None:
+                # None when this tile had no deciduous cell in reach.
+                deciduous_q[out] = 0 if tile.angles_deciduous_q is None else tile.angles_deciduous_q
             # Reported on completion, not on start: with N tiles in flight
             # there is no meaningful "current" one, and elapsed over completed
             # is throughput, which is what an ETA wants. Held back until the
@@ -622,14 +807,16 @@ def compute_horizon_tiled(
     # Push the scratch cubes through msync before anything reads them back:
     # flush() raises OSError on write-back failure, whereas a silently
     # dropped dirty page would resurface as zeroed sectors in the artifacts.
-    for cube in (angles_q, blocker, angles_noveg_q):
-        if isinstance(cube, np.memmap):
-            cube.flush()
+    for written in (angles_q, blocker, angles_noveg_q, *habit_cubes):
+        if isinstance(written, np.memmap):
+            written.flush()
     return HorizonResult(
         angles_q=angles_q,
         blocker_class=blocker,
         angles_noveg_q=angles_noveg_q,
         height_datum_m=height_datum_m,
+        angles_evergreen_q=evergreen_q,
+        angles_deciduous_q=deciduous_q,
     )
 
 

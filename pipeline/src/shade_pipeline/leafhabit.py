@@ -54,13 +54,13 @@ from affine import Affine
 from scipy import ndimage
 from scipy.spatial import cKDTree
 
-from shade_core.shade import Landcover
+from shade_core.shade import Landcover, LeafHabit
 
-HABIT_NONE: Final = 0
+HABIT_NONE: Final = int(LeafHabit.NONE)
 """Not vegetation: the cell is ground or a roof."""
 
-HABIT_EVERGREEN: Final = 1
-HABIT_DECIDUOUS: Final = 2
+HABIT_EVERGREEN: Final = int(LeafHabit.EVERGREEN)
+HABIT_DECIDUOUS: Final = int(LeafHabit.DECIDUOUS)
 
 HABIT_CODES: Final[Mapping[str, int]] = {
     "evergreen": HABIT_EVERGREEN,
