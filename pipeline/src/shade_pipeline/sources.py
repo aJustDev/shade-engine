@@ -41,6 +41,32 @@ class LidarSource(Protocol):
         ...
 
 
+def _refuse_two_editions(directory: Path, paths: Sequence[Path]) -> None:
+    """Fail when two files are the same sheet, before their points are read twice.
+
+    The CNIG replaces a sheet's edition in place: the 2024 flight of Andalusia
+    went from ``...-NPC01.laz`` (the initial automatic classification) to
+    ``...-NPC02.LAZ`` (the basic edition) in 2026-12. A directory holding both
+    would feed every point of that square to the rasterizer twice, with two
+    classifications, and nothing downstream would notice.
+    """
+    # Imported here: cnig builds on this module.
+    from shade_pipeline.cnig import parse_tile_name
+
+    by_sheet: dict[tuple[int, int], list[str]] = {}
+    for path in paths:
+        key = parse_tile_name(path.name)
+        if key is not None:
+            by_sheet.setdefault(key, []).append(path.name)
+    repeated = [names for names in by_sheet.values() if len(names) > 1]
+    if repeated:
+        listing = "; ".join(" and ".join(sorted(names)) for names in repeated)
+        raise CoverageError(
+            f"{directory} holds two editions of the same sheet ({listing}); keep one "
+            "(for the CNIG, the higher NPC is the more edited classification)"
+        )
+
+
 def lidar_footprint(paths: Sequence[Path], tolerance_m: float = 1.0) -> BaseGeometry:
     """Union of the files' extents, each grown by ``tolerance_m`` (see LocalDirectory)."""
     return unary_union([_extent(path).buffer(tolerance_m, join_style="mitre") for path in paths])
@@ -89,6 +115,7 @@ class LocalDirectory:
             if footprint.intersects(target):
                 selected.append(path)
                 footprints.append(footprint.buffer(self.coverage_tolerance_m, join_style="mitre"))
+        _refuse_two_editions(self.directory, selected)
         if not footprints or not unary_union(footprints).contains(must):
             what = (
                 f"bbox {bbox} plus a {buffer_m} m buffer"

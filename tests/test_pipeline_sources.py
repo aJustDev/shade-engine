@@ -43,6 +43,14 @@ def test_matches_uppercase_extension(tmp_path: Path) -> None:
     assert [path.name for path in files] == ["TILE.LAZ"]
 
 
+def test_two_editions_of_the_same_sheet_are_refused(tmp_path: Path) -> None:
+    """NPC01 and NPC02 of one PNOA sheet would feed its points twice."""
+    _write_tile(tmp_path / "PNOA-2024-AND-366-4141-H30-NPC01.laz", 0.5, 0.5, 119.5, 119.5)
+    _write_tile(tmp_path / "PNOA-2024-AND-366-4141-H30-NPC02.LAZ", 0.5, 0.5, 119.5, 119.5)
+    with pytest.raises(CoverageError, match="two editions of the same sheet"):
+        LocalDirectory(tmp_path).files_covering((10.0, 10.0, 110.0, 110.0), 5.0)
+
+
 def test_raises_when_union_does_not_cover(tmp_path: Path) -> None:
     _write_tile(tmp_path / "west.laz", 0.5, 0.5, 59.5, 119.5)
     with pytest.raises(CoverageError, match="do not cover"):
