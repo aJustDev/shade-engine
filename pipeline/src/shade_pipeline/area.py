@@ -98,7 +98,7 @@ REFERENCE_SECTORS: Final = 64
 REFERENCE_SAMPLES: Final = 500.0
 """``max_distance_m / resolution_m`` of the timed build: samples per sector."""
 
-ARTIFACT_BYTES_PER_COVERED_PIXEL: Final = 310
+ARTIFACT_BYTES_PER_COVERED_PIXEL: Final = 230
 """Compressed size of a finished artifact directory, per covered pixel.
 
 Cordoba's 56 Mpx build writes about 8.6 GB of COGs, nearly all of it the three
@@ -107,23 +107,26 @@ grazes is swept whole but written masked, and a masked pixel is a run of zeros
 that compresses to nothing. Checked against a masked montilla-test build (517k
 covered px, 71.4 MiB written): 7% high, which is the direction a plan wants.
 
-Doubled for fase 14: the two cubes of tree columns compress no better than
-the full one, because a tree 400 m away still raises every sector a little.
-``barcelona-test`` went from 104 to 207 MiB (x1.99) for its 1 Mpx; a city
-with no inventory only gains the evergreen cube, so this errs high there.
+Half as much again for fase 14 (ADR-034): the two cubes of tree columns
+compress no better than the full one did, because a tree 400 m away still
+raises every sector a little, and the full one is gone. ``barcelona-test``
+went from 104.4 to 155.1 MiB (x1.49) for its 1 Mpx; the blocker classes of
+the vegetation-free horizon halve (5.4 -> 2.8 MiB). A city with no inventory
+has no deciduous cube, so this errs high there.
 """
 
 
 def sweep_cube_count(config: CityConfig) -> int:
     """How many horizon cubes a build of this city sweeps into scratch.
 
-    The full one, the blocker classes and the vegetation-free one since
-    ADR-017; the evergreen tree columns for every city since fase 14 (a city
-    with no inventory is all evergreen); and the deciduous ones when the city
-    declares a leaf habit inventory, which is a guess before the build: the
-    sweep skips that cube if no cell turns out deciduous.
+    The vegetation-free horizon and its blocker classes; the evergreen tree
+    columns for every city (a city with no inventory is all evergreen); and
+    the deciduous ones when the city declares a leaf habit inventory, which is
+    a guess before the build: the sweep skips that cube if no cell turns out
+    deciduous. The full horizon is no longer swept (ADR-034): it is the
+    maximum of the other three.
     """
-    return 4 + (1 if config.leaf_habit is not None else 0)
+    return 3 + (1 if config.leaf_habit is not None else 0)
 
 
 class AreaError(ValueError):
@@ -453,7 +456,7 @@ def plan_area(
     pad = buffer_pixels(config.horizon_max_distance_m, resolution)
     cubes = sweep_cube_count(config)
     sweep_bytes = estimate_sweep_worker_bytes(
-        config.horizon_sectors, tile_size, pad, habit_cubes=cubes - 3
+        config.horizon_sectors, tile_size, pad, habit_cubes=cubes - 2, full=False
     )
     tiles_bytes = estimate_tiles_worker_bytes(rows, cols)
     return AreaPlan(

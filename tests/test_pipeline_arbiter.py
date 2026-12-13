@@ -95,6 +95,7 @@ def test_the_cube_fixture_agrees_with_the_engine_over_open_sky() -> None:
     scale = 90.0 / 255.0
     position = (sun.azimuth_deg % 360.0) / (360.0 / params.sectors)
     lower = int(position) % params.sectors
+    assert result.angles_q is not None
     horizon = result.angles_q[lower].astype(np.float32) * scale
     engine = sun.elevation_deg < horizon[30:90, 30:90]
 

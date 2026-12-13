@@ -8,7 +8,7 @@ import pytest
 from numpy.testing import assert_array_equal
 
 import synthetic
-from shade_core.shade import Landcover, LeafHabit
+from shade_core.shade import NO_BLOCKER, Landcover, LeafHabit
 from shade_pipeline.budget import estimate_sweep_worker_bytes
 from shade_pipeline.horizon import (
     HorizonParams,
@@ -74,14 +74,22 @@ def test_without_a_habit_the_three_cubes_are_those_of_before() -> None:
 
 @pytest.mark.parametrize("seed", [1, 2, 3])
 def test_the_full_horizon_is_the_maximum_of_the_three_bit_for_bit(seed: int) -> None:
-    """The identity fase 14 rests on: no cube is lost by splitting the obstacles."""
+    """The identity fase 14 rests on: no cube is lost by splitting the obstacles.
+
+    Against the sweep without a habit, which is the only one that still
+    computes the full horizon: the layout by cause no longer does (ADR-034),
+    and this identity is why it need not.
+    """
     dsm, dtm, landcover, habit = _mixed_city(seed)
     window = _full_window(dsm)
+    full, _, noveg = quantized_horizon_block(dsm, dtm, landcover, 1.0, PARAMS, window, 100.0)
     cubes = quantized_horizon_cubes(dsm, dtm, landcover, habit, 1.0, PARAMS, window, 100.0)
+    assert cubes.angles_q is None, "the layout by cause sweeps no full horizon"
     assert cubes.angles_evergreen_q is not None
     assert cubes.angles_deciduous_q is not None
+    assert_array_equal(cubes.angles_noveg_q, noveg)
     assert_array_equal(
-        cubes.angles_q,
+        full,
         np.maximum(
             cubes.angles_noveg_q, np.maximum(cubes.angles_evergreen_q, cubes.angles_deciduous_q)
         ),
@@ -103,12 +111,64 @@ def test_the_full_horizon_is_the_maximum_of_the_three_bit_for_bit(seed: int) -> 
 def test_the_identity_holds_on_the_tree_scene() -> None:
     dsm, dtm, landcover, _ = synthetic.tree_scene()
     habit = np.where(landcover == Landcover.VEGETATION, LeafHabit.DECIDUOUS, LeafHabit.NONE)
+    window = _full_window(dsm)
+    full, _, _ = quantized_horizon_block(dsm, dtm, landcover, 1.0, PARAMS, window)
     cubes = quantized_horizon_cubes(
-        dsm, dtm, landcover, habit.astype(np.uint8), 1.0, PARAMS, _full_window(dsm)
+        dsm, dtm, landcover, habit.astype(np.uint8), 1.0, PARAMS, window
     )
     assert cubes.angles_evergreen_q is not None and cubes.angles_deciduous_q is not None
     assert not cubes.angles_evergreen_q.any(), "no evergreen tree: an open evergreen sky"
-    assert_array_equal(cubes.angles_q, np.maximum(cubes.angles_noveg_q, cubes.angles_deciduous_q))
+    assert_array_equal(full, np.maximum(cubes.angles_noveg_q, cubes.angles_deciduous_q))
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_the_classes_by_cause_are_those_of_the_vegetation_free_horizon(seed: int) -> None:
+    """A building, the ground or nothing: a felled crown never raises a sector.
+
+    And they pair with the vegetation-free angle exactly as the old classes
+    paired with the full one, which is the invariant ``verify`` holds them to.
+    """
+    dsm, dtm, landcover, habit = _mixed_city(seed)
+    cubes = quantized_horizon_cubes(
+        dsm, dtm, landcover, habit, 1.0, PARAMS, _full_window(dsm), 100.0
+    )
+    assert set(np.unique(cubes.blocker)) <= {Landcover.GROUND, Landcover.BUILDING, NO_BLOCKER}
+    assert not ((cubes.angles_noveg_q > 0) & (cubes.blocker == NO_BLOCKER)).any()
+    assert (cubes.blocker == Landcover.BUILDING).any() and (cubes.blocker == Landcover.GROUND).any()
+
+
+def test_the_tree_in_front_of_a_wall_leaves_the_wall_as_the_blocker() -> None:
+    """The full sweep names the crown; the vegetation-free one, the wall behind it."""
+    rows, cols = 30, 30
+    dtm = np.full((rows, cols), 100.0, dtype=np.float32)
+    dsm = dtm.copy()
+    landcover = np.full((rows, cols), Landcover.GROUND, dtype=np.uint8)
+    dsm[:, 18] += 12.0  # a row of 12 m crowns 3 m east of the observer column
+    landcover[:, 18] = Landcover.VEGETATION
+    dsm[:, 25] += 8.0  # an 8 m wall 10 m east, lower in angle than the crowns
+    landcover[:, 25] = Landcover.BUILDING
+    habit = np.where(landcover == Landcover.VEGETATION, LeafHabit.DECIDUOUS, 0).astype(np.uint8)
+    params = HorizonParams(max_distance_m=20.0, sectors=4)
+    window = (14, 15, 15, 16)
+    east = 1
+    _, legacy, _ = quantized_horizon_block(dsm, dtm, landcover, 1.0, params, window)
+    cubes = quantized_horizon_cubes(dsm, dtm, landcover, habit, 1.0, params, window)
+    assert legacy[east, 0, 0] == Landcover.VEGETATION
+    assert cubes.blocker[east, 0, 0] == Landcover.BUILDING
+
+
+def test_the_relief_is_the_ground_class() -> None:
+    """A cliff raises the vegetation-free horizon, and its class says ground: terrain."""
+    rows, cols = 40, 40
+    dtm = np.full((rows, cols), 100.0, dtype=np.float32)
+    dtm[:, 25:] = 130.0
+    dsm = dtm.copy()
+    landcover = np.full((rows, cols), Landcover.GROUND, dtype=np.uint8)
+    habit = np.zeros((rows, cols), dtype=np.uint8)
+    cubes = quantized_horizon_cubes(dsm, dtm, landcover, habit, 1.0, PARAMS, (0, rows, 0, 20))
+    raised = cubes.angles_noveg_q > 0
+    assert raised.any()
+    assert (cubes.blocker[raised] == Landcover.GROUND).all()
 
 
 def test_a_hillside_is_never_tree_shade() -> None:
@@ -168,7 +228,9 @@ def test_the_cubes_by_habit_do_not_depend_on_tiles_or_workers(
     )
     assert tiled.angles_evergreen_q is not None and tiled.angles_deciduous_q is not None
     assert reference.angles_evergreen_q is not None and reference.angles_deciduous_q is not None
-    assert_array_equal(np.asarray(tiled.angles_q), reference.angles_q)
+    assert tiled.angles_q is None and reference.angles_q is None
+    assert_array_equal(np.asarray(tiled.blocker_class), reference.blocker)
+    assert_array_equal(np.asarray(tiled.angles_noveg_q), reference.angles_noveg_q)
     assert_array_equal(np.asarray(tiled.angles_evergreen_q), reference.angles_evergreen_q)
     assert_array_equal(np.asarray(tiled.angles_deciduous_q), reference.angles_deciduous_q)
 
@@ -197,3 +259,10 @@ def test_each_cube_by_habit_is_budgeted() -> None:
     two = estimate_sweep_worker_bytes(64, 512, 500, habit_cubes=2)
     assert plain < one < two
     assert two - one == one - plain
+
+
+def test_the_sweep_by_cause_costs_less_than_the_transition() -> None:
+    """Without the full horizon a worker drops a cube and an accumulator."""
+    transition = estimate_sweep_worker_bytes(64, 512, 500, habit_cubes=2)
+    by_cause = estimate_sweep_worker_bytes(64, 512, 500, habit_cubes=2, full=False)
+    assert by_cause < transition

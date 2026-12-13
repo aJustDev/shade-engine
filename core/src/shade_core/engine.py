@@ -35,12 +35,15 @@ ARTIFACT_ENGINE_VERSION: Final = 2
 ([[ADR-026]]); the radius is the only bound, with the ``geometric`` schedule
 withdrawn ([[ADR-028]]); and a corner tie is broken by row.
 
-2: the leaf habit of every vegetation cell (``leaf_habit.tif``) and the
-horizons of the evergreen and of the deciduous tree columns alone
-(``horizon_evergreen.tif``, ``horizon_deciduous.tif``), from which the exact
-tree shade and the leafless winter are computed (fase 14). The three cubes of
-1 keep their values bit for bit; what moves is what a reader can ask of the
-directory, and a version 1 directory cannot answer it.
+2: the layout by cause (fase 14, [[ADR-034]]). The leaf habit of every
+vegetation cell (``leaf_habit.tif``) and the horizons of the evergreen and of
+the deciduous tree columns alone (``horizon_evergreen.tif``,
+``horizon_deciduous.tif``), from which the exact tree shade and the leafless
+winter are computed. ``horizon.tif`` is no longer written: it is the maximum of
+those two and ``horizon_noveg.tif``, which keeps its values bit for bit. What
+moves is ``blocker_class.tif``, which now holds the classes of the
+vegetation-free horizon (a building, the ground, or nothing) instead of those
+of the full one, so a reader of version 1 would misread it.
 
 Absent (``None``) means older than all of that, which is the only thing that can
 be said honestly about a file written before the field existed -- which is why

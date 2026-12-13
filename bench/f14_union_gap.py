@@ -7,6 +7,11 @@ than the maximum of the interpolations, so a pixel between two sectors can be
 shade by the full cube and sun by the union. This counts those pixels, with
 leaves, over the ladder instants of an artifact directory.
 
+Since step 9 the build writes no ``horizon.tif``; the full horizon is taken
+here as what it is by construction, the maximum of the three cubes sector by
+sector (the 0.115% of the milestone was measured against the swept one, and
+the two are bit-identical).
+
     uv run python bench/f14_union_gap.py [artifact_dir]
 
 shade-docs: milestones/fase-14-sombra-de-arbol-y-hoja-caduca.md
@@ -16,9 +21,10 @@ import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import rasterio
 
-from shade_core.artifacts import HORIZON_FILENAME, load_metadata
+from shade_core.artifacts import load_metadata
 from shade_core.solar import sun_position
 from shade_pipeline.shade_raster import STATE_SUN, InstantSources
 from shade_pipeline.tiles import bounds_wgs84
@@ -41,7 +47,11 @@ for day in DAYS:
             continue
         with InstantSources(ART, sun) as sources:
             union = sources.cause_states(0, sources.rows)[0] != STATE_SUN
-            full = sources._below(sources._horizon, 0, sources.rows)
+            cubes = [sources._noveg, sources._evergreen, sources._deciduous]
+            flanks = [sources._flanks(cube, 0, sources.rows) for cube in cubes if cube is not None]
+            lower = np.maximum.reduce([low for low, _ in flanks])
+            upper = np.maximum.reduce([up for _, up in flanks])
+            full = np.float64(sun.elevation_deg) < sources._interpolate(lower, upper)
             with rasterio.open(f"{ART}/canopy.tif") as src:
                 full |= src.read(1) != 0
         lost = int((full & ~union).sum())
@@ -58,4 +68,4 @@ print(
     f"all instants: lost {total_lost} px, {total_lost / total_shade:.3%} of the shade; "
     f"gained {total_gained} px"
 )
-print(f"(of {HORIZON_FILENAME} and the union, over {ART})")
+print(f"(of the maximum of the three cubes and the union, over {ART})")

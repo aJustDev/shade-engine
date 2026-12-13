@@ -67,6 +67,7 @@ from shade_pipeline.grid import buffer_pixels, grid_shape, padded_bbox, transfor
 from shade_pipeline.horizon import ANGLE_MAX_DEG, HorizonParams, compute_horizon_tiled
 from shade_pipeline.leafhabit import (
     HABIT_CODES,
+    HabitCounts,
     InventoryPoints,
     all_evergreen,
     assign_habit,
@@ -95,6 +96,19 @@ from shade_pipeline.verify import ensure_verified
 
 ARTIFACT_VERSION = "v1"
 _VERSIONED_PACKAGES = ("shade-pipeline", "shade-core", "laspy", "rasterio", "numpy")
+OPTIONAL_ARTIFACTS = (
+    HORIZON_FILENAME,
+    HORIZON_EVERGREEN_FILENAME,
+    HORIZON_DECIDUOUS_FILENAME,
+    LEAF_HABIT_FILENAME,
+    COVERAGE_FILENAME,
+    TREE_INVENTORY_FILENAME,
+)
+"""The files a build writes only in some layouts or for some configs.
+
+Removed before a build writes anything, so a rebuild never leaves one of the
+last build's beside its own (see the sweep phase of :func:`build_city`).
+"""
 
 
 def _source_dates(per_file: Mapping[str, date | None]) -> SourceDates | None:
@@ -120,6 +134,7 @@ def build_city(
     trees: TreeInventorySource | None = None,
     declutter: bool = True,
     events: EventSink | None = None,
+    by_cause: bool = True,
 ) -> Path:
     """Produce ``<output_root>/<city>/v1/`` artifacts; returns that directory.
 
@@ -143,6 +158,15 @@ def build_city(
     ``events`` receives the same phase boundaries as structured records (see
     :mod:`shade_pipeline.events`), for a supervisor or console that has to know
     where a multi-hour build is without parsing the sentences above.
+
+    ``by_cause`` picks the layout of the horizon. True is ADR-034: the
+    vegetation-free horizon with the class of what raises it (building, ground
+    or nothing), the horizons of the evergreen and the deciduous tree columns,
+    and ``leaf_habit.tif``; no full horizon, which is their maximum. False
+    writes the layout every city had before fase 14 (``horizon.tif``, its
+    blocker classes and the vegetation-free horizon) and exists only so the
+    tests can keep a directory of that era while the readers still accept
+    one; it goes with them (fase 14, step 10).
     """
     if params is None:
         params = HorizonParams(
@@ -266,7 +290,7 @@ def build_city(
     # sweep reads the crowns of the whole margin.
     habit_points: InventoryPoints | None = None
     habit_files: list[Path] = []
-    if config.leaf_habit is not None:
+    if by_cause and config.leaf_habit is not None:
         phase_start = time.monotonic()
         habit_files = inventory_files(config.leaf_habit.inventory)
         reach = config.leaf_habit.radius_m
@@ -342,29 +366,32 @@ def build_city(
 
     # After the footprint override, which is the last thing to change the
     # landcover: a crown relabelled as roof has no habit.
-    phase_start = time.monotonic()
-    if habit_points is not None and config.leaf_habit is not None:
-        habit, habit_counts = assign_habit(
-            stack.landcover,
-            stack.transform,
-            habit_points,
-            radius_m=config.leaf_habit.radius_m,
-            default=HABIT_CODES[config.leaf_habit.default],
+    habit: npt.NDArray[np.uint8] | None = None
+    habit_counts: HabitCounts | None = None
+    if by_cause:
+        phase_start = time.monotonic()
+        if habit_points is not None and config.leaf_habit is not None:
+            habit, habit_counts = assign_habit(
+                stack.landcover,
+                stack.transform,
+                habit_points,
+                radius_m=config.leaf_habit.radius_m,
+                default=HABIT_CODES[config.leaf_habit.default],
+            )
+        else:
+            habit, habit_counts = all_evergreen(stack.landcover)
+        say(
+            f"leaf habit: {habit_counts.evergreen:,} evergreen and {habit_counts.deciduous:,} "
+            f"deciduous vegetation cells ({habit_counts.by_nearest_tree:,} by the nearest tree, "
+            f"{habit_counts.by_patch:,} by their patch, {habit_counts.by_default:,} by default) "
+            f"in {format_duration(time.monotonic() - phase_start)}"
         )
-    else:
-        habit, habit_counts = all_evergreen(stack.landcover)
-    say(
-        f"leaf habit: {habit_counts.evergreen:,} evergreen and {habit_counts.deciduous:,} "
-        f"deciduous vegetation cells ({habit_counts.by_nearest_tree:,} by the nearest tree, "
-        f"{habit_counts.by_patch:,} by their patch, {habit_counts.by_default:,} by default) in "
-        f"{format_duration(time.monotonic() - phase_start)}"
-    )
-    phase(
-        "leaf_habit",
-        phase_start,
-        evergreen=habit_counts.evergreen,
-        deciduous=habit_counts.deciduous,
-    )
+        phase(
+            "leaf_habit",
+            phase_start,
+            evergreen=habit_counts.evergreen,
+            deciduous=habit_counts.deciduous,
+        )
 
     rows, cols = grid_shape(config.bbox, resolution)
     inner = (pad, pad + rows, pad, pad + cols)
@@ -408,24 +435,45 @@ def build_city(
         )
         say(f"horizon sweep done in {format_duration(time.monotonic() - phase_start)}")
         phase("sweep", phase_start)
+        # A rebuild writes into the directory of the last build, and a file
+        # this build does not produce would survive beside the ones it does:
+        # the full horizon of a build before ADR-034 next to blocker classes
+        # that are no longer its own, or the area of a city that dropped it.
+        # Every reader takes a file's presence as a promise, so the optional
+        # ones go before anything is written. The sweep is the last thing that
+        # can fail for a reason of its own; after it, only writes.
+        for name in OPTIONAL_ARTIFACTS:
+            (out_dir / name).unlink(missing_ok=True)
         # Read before `del result` below: the manifest is written much later,
         # and a cube without its datum cannot be reproduced.
         height_datum_m = result.height_datum_m
-        timed_cog(
-            out_dir / HORIZON_FILENAME,
-            result.angles_q,
-            tags={
-                **common,
-                "angle_max_deg": str(ANGLE_MAX_DEG),
-                "sectors": str(params.sectors),
-                "max_distance_m": str(params.max_distance_m),
-                "observer_height_m": str(params.observer_height_m),
-            },
-        )
+        if result.angles_q is not None:
+            timed_cog(
+                out_dir / HORIZON_FILENAME,
+                result.angles_q,
+                tags={
+                    **common,
+                    "angle_max_deg": str(ANGLE_MAX_DEG),
+                    "sectors": str(params.sectors),
+                    "max_distance_m": str(params.max_distance_m),
+                    "observer_height_m": str(params.observer_height_m),
+                },
+            )
+        # Without the full horizon, the classes are those of the
+        # vegetation-free one, and the tag says so: a reader of the old layout
+        # would otherwise take "ground" for "a crown nobody felled".
         timed_cog(
             out_dir / BLOCKER_CLASS_FILENAME,
             result.blocker_class,
-            tags={**common, "no_blocker": str(NO_BLOCKER)},
+            tags={
+                **common,
+                "no_blocker": str(NO_BLOCKER),
+                **(
+                    {}
+                    if result.angles_q is not None
+                    else {"surface": "vegetation lowered to terrain"}
+                ),
+            },
         )
         timed_cog(
             out_dir / HORIZON_NOVEG_FILENAME,
@@ -469,11 +517,12 @@ def build_city(
     timed_cog(out_dir / DSM_FILENAME, stack.dsm[crop], tags=common)
     timed_cog(out_dir / DTM_FILENAME, stack.dtm[crop], tags=common)
     timed_cog(out_dir / LANDCOVER_FILENAME, stack.landcover[crop], tags=common)
-    timed_cog(
-        out_dir / LEAF_HABIT_FILENAME,
-        habit[crop],
-        tags={**common, "evergreen": "1", "deciduous": "2"},
-    )
+    if habit is not None:
+        timed_cog(
+            out_dir / LEAF_HABIT_FILENAME,
+            habit[crop],
+            tags={**common, "evergreen": "1", "deciduous": "2"},
+        )
     del habit
     canopy = canopy_mask(stack.dsm[crop], stack.dtm[crop], stack.landcover[crop])
     timed_cog(
@@ -564,7 +613,9 @@ def build_city(
             covered_fraction=float(coverage.sum()) / coverage.size,
         ),
         tree_inventory=tree_params,
-        leaf_habit=LeafHabitBuildParams(
+        leaf_habit=None
+        if habit_counts is None
+        else LeafHabitBuildParams(
             source=[str(path) for path in habit_files] or None,
             source_sha256={str(path): file_sha256(path) for path in habit_files},
             table=None if config.leaf_habit is None else config.leaf_habit.table,

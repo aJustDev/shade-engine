@@ -14,6 +14,7 @@ import pytest
 import synthetic
 from shade_core.horizon import HorizonGrid
 from shade_core.shade import (
+    LEAF_HABIT_CAVEAT,
     NO_BLOCKER,
     OPAQUE_CANOPY_CAVEAT,
     Landcover,
@@ -130,8 +131,33 @@ def test_by_cause_trees_alone_are_vegetation_and_a_skyline_alone_is_its_blocker(
     assert trees.shade_type is ShadeType.VEGETATION
     wall = is_shaded(_cause_scene(noveg=40.0, evergreen=10.0), *POINT, MIDDAY)
     assert wall.shade_type is ShadeType.BUILDING
-    hill = is_shaded(_cause_scene(noveg=40.0, evergreen=10.0, blocker=NO_BLOCKER), *POINT, MIDDAY)
-    assert (hill.state, hill.shade_type) == (ShadeState.SHADE, None), "terrain, untyped"
+    hill = is_shaded(
+        _cause_scene(noveg=40.0, evergreen=10.0, blocker=Landcover.GROUND), *POINT, MIDDAY
+    )
+    assert (hill.state, hill.shade_type) == (ShadeState.SHADE, ShadeType.TERRAIN)
+    edge = is_shaded(_cause_scene(noveg=40.0, evergreen=10.0, blocker=NO_BLOCKER), *POINT, MIDDAY)
+    assert (edge.state, edge.shade_type) == (ShadeState.SHADE, None), "nothing named, untyped"
+
+
+def test_by_cause_the_relief_is_typed_by_the_vegetation_free_skyline() -> None:
+    """The contributing sector is that of the vegetation-free skyline, whose classes these are.
+
+    A hillside to the south and a building to the north: with the sun due
+    south only the hillside can be holding it, whatever the trees do.
+    """
+    angles = np.zeros((64, 3, 3), dtype=np.float32)
+    angles[24:41] = 40.0  # the southern half of the sky closed by the relief
+    classes = np.full((64, 3, 3), NO_BLOCKER, dtype=np.uint8)
+    classes[24:41] = Landcover.GROUND
+    classes[56:] = Landcover.BUILDING
+    noveg = HorizonGrid(angles_deg=angles, resolution_m=1.0, origin=(0.0, 3.0))
+    scene = ShadeScene(
+        horizon=noveg,
+        sector_classes=classes,
+        horizon_noveg=noveg,
+        horizon_evergreen=_flat_grid(0.0),
+    )
+    assert is_shaded(scene, *POINT, MIDDAY).shade_type is ShadeType.TERRAIN
 
 
 def test_by_cause_a_deciduous_skyline_needs_leaves() -> None:
@@ -159,6 +185,13 @@ def test_the_opaque_canopy_caveat_rides_on_vegetation_shade() -> None:
     assert caveats_for([ShadeType.VEGETATION]) == [OPAQUE_CANOPY_CAVEAT]
 
 
+def test_a_scene_by_cause_carries_the_caveat_of_the_leaf_calendar() -> None:
+    """By cause the winter error is gone where the inventory reaches; the rest is said."""
+    assert caveats_for([ShadeType.VEGETATION], by_cause=True) == [LEAF_HABIT_CAVEAT]
+    assert caveats_for([ShadeType.TERRAIN, ShadeType.BOTH], by_cause=True) == []
+    assert "evergreen" in LEAF_HABIT_CAVEAT and "calendar" in LEAF_HABIT_CAVEAT
+
+
 def test_a_shade_the_skyline_would_hold_carries_no_caveat() -> None:
     """BOTH means a wall closes the sky anyway, so bare branches change nothing.
 
@@ -182,6 +215,7 @@ def paired_scenes() -> tuple[ShadeScene, ShadeScene]:
     dsm, dtm = synthetic.cube_scene()
     landcover = synthetic.cube_landcover()
     result = compute_horizon_tiled(dsm, dtm, landcover, 1.0, HorizonParams(max_distance_m=30.0))
+    assert result.angles_q is not None
     grid = HorizonGrid(
         angles_deg=result.angles_q.astype(np.float32) * np.float32(90.0 / 255.0),
         resolution_m=1.0,

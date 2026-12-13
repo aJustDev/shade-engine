@@ -81,6 +81,15 @@ Everything else runs against the current code. `verify_s3_arbiter.py` and
 `verify_s4.py` are the exit gates of their sessions, and the two worth
 re-running after touching `raycast.py` or `horizon.py`.
 
+**Since fase 14 (step 9) no build writes `horizon.tif`.** The full horizon is
+the maximum of `horizon_noveg.tif`, `horizon_evergreen.tif` and
+`horizon_deciduous.tif`, bit for bit, and nothing in the product reads it any
+more (ADR-034). The scripts above that open `horizon.tif` -- most of S2-S5 --
+need a directory of the legacy layout: the reference cubes under `data/bench/`
+already are, and a fresh one comes from `build_city(..., by_cause=False)`,
+which keeps writing it while the readers of the legacy layout exist.
+`f14_union_gap.py` takes the maximum of the three instead.
+
 ## Index
 
 **Inputs.** `prep_stack.py`, `prep_stack_wide.py` build the padded raster stacks

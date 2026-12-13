@@ -27,14 +27,27 @@ CHECK_NAMES = [
     "files",
     "layout",
     "horizon-blocker invariant",
-    "horizon-noveg invariant",
     "horizon by habit",
+    "band continuity",
     "elevation sanity",
     "class values",
 ]
+"""The checks of a directory by cause (ADR-034), the layout of every build."""
+
+LEGACY_CHECK_NAMES = [
+    "metadata",
+    "files",
+    "layout",
+    "horizon-blocker invariant",
+    "horizon-noveg invariant",
+    "band continuity",
+    "elevation sanity",
+    "class values",
+]
+"""The checks of a directory from before fase 14, which still verifies until rebuilt."""
 
 
-def _zero_tail(artifact_dir: Path, filename: str = artifacts.HORIZON_FILENAME) -> int:
+def _zero_tail(artifact_dir: Path, filename: str = artifacts.HORIZON_NOVEG_FILENAME) -> int:
     """Zero an angle cube from its most-blockered band onward; returns that band.
 
     Models the real Cordoba corruption (a silently lost band tail) while
@@ -64,6 +77,12 @@ def test_verify_passes_on_fresh_build(built_city: Path) -> None:
     ensure_verified(built_city)  # must not raise
 
 
+def test_verify_passes_on_a_legacy_build(legacy_city: Path) -> None:
+    results = verify_artifacts(legacy_city)
+    assert [result.name for result in results] == LEGACY_CHECK_NAMES
+    assert [result.failure for result in results] == [None] * len(LEGACY_CHECK_NAMES)
+
+
 def test_verify_passes_on_a_city_with_an_area(masked_city: Path) -> None:
     """Half the grid uncomputed and every check still green, plus the new one."""
     results = verify_artifacts(masked_city)
@@ -85,13 +104,12 @@ def test_verify_catches_a_leak_outside_the_area(masked_city: Path, tmp_path: Pat
     # are a real pixel's, so every cross-cube invariant still holds among them.
     # The busiest column, or the leak would be zeros and indistinguishable from
     # a correctly masked one.
-    with rasterio.open(artifact_dir / artifacts.HORIZON_FILENAME) as src:
+    with rasterio.open(artifact_dir / artifacts.HORIZON_NOVEG_FILENAME) as src:
         computed = src.read()[:, :, :40]
     source_col = int((computed > 0).sum(axis=(0, 1)).argmax())
     assert (computed[:, :, source_col] > 0).any(), "the fixture has no blocked column"
 
     for name in (
-        artifacts.HORIZON_FILENAME,
         artifacts.HORIZON_NOVEG_FILENAME,
         artifacts.BLOCKER_CLASS_FILENAME,
         artifacts.HORIZON_EVERGREEN_FILENAME,
@@ -175,49 +193,88 @@ def test_verify_catches_canopy_the_city_has_no_tree_for(built_city: Path, tmp_pa
         ensure_verified(artifact_dir)
 
 
-def test_verify_catches_zeroed_horizon_tail(built_city: Path, tmp_path: Path) -> None:
+def test_verify_catches_zeroed_noveg_tail(built_city: Path, tmp_path: Path) -> None:
+    """The Cordoba corruption, in the cube that now carries the classes.
+
+    By cause, the blocker classes are those of the vegetation-free horizon, so
+    the angle/class invariant polices it as it policed the full one; and the
+    first zeroed band falls out of line with its neighbours.
+    """
     artifact_dir = tmp_path / "cube"
     shutil.copytree(built_city, artifact_dir)
     _zero_tail(artifact_dir)
 
     results = verify_artifacts(artifact_dir)
     failing = {result.name for result in results if not result.passed}
-    # Every cross-cube invariant catches it: the classes disagree with the
-    # zeroed angles, a vegetation-free horizon standing above a zeroed full one
-    # is impossible, and the full one is no longer the maximum of the three.
-    assert failing == {
-        "horizon-blocker invariant",
-        "horizon-noveg invariant",
-        "horizon by habit",
-    }
+    assert failing == {"horizon-blocker invariant", "band continuity"}
     with pytest.raises(VerificationError, match="horizon-blocker"):
         ensure_verified(artifact_dir)
 
 
-def test_verify_catches_zeroed_noveg_tail(built_city: Path, tmp_path: Path) -> None:
-    """A cube the blocker classes cannot police: the noveg check and the habit one see it.
+def test_verify_catches_a_lost_band_in_a_tree_cube(grove_city: Path, tmp_path: Path) -> None:
+    """The cube nothing else reads: no classes to disagree with, no full horizon to bound it.
+
+    Until step 9 the full horizon had to be the maximum of the three, which
+    caught this; without it, only the continuity between sectors does.
+    """
+    artifact_dir = tmp_path / "grove"
+    shutil.copytree(grove_city, artifact_dir)
+    name = artifacts.HORIZON_DECIDUOUS_FILENAME
+    with rasterio.open(artifact_dir / name) as src:
+        cube, tags, transform, crs = src.read(), src.tags(), src.transform, str(src.crs)
+    assert cube[8].mean() >= 1.0, "the fixture's deciduous cube is too empty to judge"
+    cube[8] = 0
+    write_cog(artifact_dir / name, cube, transform, crs, tags=tags)
+
+    results = verify_artifacts(artifact_dir)
+    failing = {result.name: result.failure for result in results if not result.passed}
+    assert list(failing) == ["band continuity"]
+    assert failing["band continuity"] == (
+        f"{name}: band(s) 9 far below their neighbours -- the cube likely lost data"
+    )
+
+
+def test_verify_catches_zeroed_horizon_tail_in_a_legacy_build(
+    legacy_city: Path, tmp_path: Path
+) -> None:
+    artifact_dir = tmp_path / "cube"
+    shutil.copytree(legacy_city, artifact_dir)
+    _zero_tail(artifact_dir, artifacts.HORIZON_FILENAME)
+
+    results = verify_artifacts(artifact_dir)
+    failing = {result.name for result in results if not result.passed}
+    # Every cross-cube invariant catches it: the classes disagree with the
+    # zeroed angles, and a vegetation-free horizon standing above a zeroed full
+    # one is impossible.
+    assert failing == {"horizon-blocker invariant", "horizon-noveg invariant", "band continuity"}
+    with pytest.raises(VerificationError, match="horizon-blocker"):
+        ensure_verified(artifact_dir)
+
+
+def test_verify_catches_zeroed_noveg_tail_in_a_legacy_build(
+    legacy_city: Path, tmp_path: Path
+) -> None:
+    """A cube the legacy blocker classes cannot police: the noveg check sees it.
 
     Zeroing angles *downward* passes "never above the full horizon" -- what
     gives it away is that a sector a building blocks must read the same in
-    both cubes, and zero is not that. Since fase 14 the full horizon also has
-    to be the maximum of the cubes by obstacle, and with no vegetation here
-    that maximum is the zeroed one.
+    both cubes, and zero is not that.
     """
     artifact_dir = tmp_path / "cube"
-    shutil.copytree(built_city, artifact_dir)
+    shutil.copytree(legacy_city, artifact_dir)
     _zero_tail(artifact_dir, artifacts.HORIZON_NOVEG_FILENAME)
 
     results = verify_artifacts(artifact_dir)
     failing = {result.name for result in results if not result.passed}
-    assert failing == {"horizon-noveg invariant", "horizon by habit"}
+    assert failing == {"horizon-noveg invariant", "band continuity"}
     with pytest.raises(VerificationError, match="blocked by a building"):
         ensure_verified(artifact_dir)
 
 
-def test_verify_skips_noveg_check_on_older_artifacts(built_city: Path, tmp_path: Path) -> None:
+def test_verify_skips_noveg_check_on_older_artifacts(legacy_city: Path, tmp_path: Path) -> None:
     """Artifacts predating the second cube verify green on what they do have."""
     artifact_dir = tmp_path / "cube"
-    shutil.copytree(built_city, artifact_dir)
+    shutil.copytree(legacy_city, artifact_dir)
     (artifact_dir / artifacts.HORIZON_NOVEG_FILENAME).unlink()
 
     results = verify_artifacts(artifact_dir)
@@ -233,6 +290,18 @@ def test_verify_reports_missing_files(built_city: Path, tmp_path: Path) -> None:
     results = verify_artifacts(artifact_dir)
     assert [result.name for result in results] == ["metadata", "files"]
     assert results[-1].failure == f"missing: {artifacts.CANOPY_FILENAME}"
+
+
+def test_a_directory_without_the_full_horizon_must_be_by_cause(
+    built_city: Path, tmp_path: Path
+) -> None:
+    """No horizon.tif is only legitimate with the cubes by cause beside it."""
+    artifact_dir = tmp_path / "cube"
+    shutil.copytree(built_city, artifact_dir)
+    (artifact_dir / artifacts.LEAF_HABIT_FILENAME).unlink()
+
+    results = verify_artifacts(artifact_dir)
+    assert results[-1].failure == f"missing: {artifacts.LEAF_HABIT_FILENAME}"
 
 
 def test_cli_verify_green_then_corrupted(built_city: Path, tmp_path: Path) -> None:

@@ -161,7 +161,7 @@ def cpu_budget() -> int:
 
 
 def estimate_sweep_worker_bytes(
-    sectors: int, tile_size: int, pad_px: int, *, habit_cubes: int = 0
+    sectors: int, tile_size: int, pad_px: int, *, habit_cubes: int = 0, full: bool = True
 ) -> int:
     """Peak memory of one horizon-sweep worker, deliberately over-estimated.
 
@@ -184,12 +184,15 @@ def estimate_sweep_worker_bytes(
     ``habit_cubes`` counts the horizons by leaf habit (fase 14: evergreen, and
     deciduous when there is any), each one more output cube, one more float32
     surface of the padded window and one more accumulator with its
-    temporary.
+    temporary. ``full=False`` is the sweep of ADR-034, which no longer keeps
+    the full horizon: one output cube, one float32 accumulator and its slope
+    temporary fewer, and one uint8 copy of the landcover more (the
+    vegetation-free classes the blocker is taken from).
     """
     window = tile_size + 2 * pad_px
-    cubes = (3 + habit_cubes) * sectors * tile_size * tile_size
-    surfaces = (2 + habit_cubes) * window * window * 4
-    working = (12 + 2 * habit_cubes) * tile_size * tile_size * 4
+    cubes = (2 + int(full) + habit_cubes) * sectors * tile_size * tile_size
+    surfaces = (2 + habit_cubes) * window * window * 4 + (0 if full else window * window)
+    working = (12 - (0 if full else 2) + 2 * habit_cubes) * tile_size * tile_size * 4
     in_flight = cubes  # the copy the parent holds while filing it away
     return cubes + surfaces + working + in_flight
 

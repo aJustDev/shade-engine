@@ -92,6 +92,7 @@ def test_noveg_horizon_never_rises_above_the_full_one() -> None:
     """Felling trees can only open the sky. True pixel by pixel, sector by sector."""
     dsm, dtm, landcover = _wall_behind_tree()
     result = compute_horizon_tiled(dsm, dtm, landcover, 1.0, HorizonParams(max_distance_m=20.0))
+    assert result.angles_q is not None
     assert (result.angles_noveg_q <= result.angles_q).all()
 
 
@@ -103,6 +104,7 @@ def test_noveg_horizon_equals_the_full_one_without_vegetation(cube_grid: Horizon
     """
     dsm, dtm = synthetic.cube_scene()
     result = compute_horizon_tiled(dsm, dtm, synthetic.cube_landcover(), 1.0, CUBE_PARAMS)
+    assert result.angles_q is not None
     difference = result.angles_q.astype(np.int16) - result.angles_noveg_q.astype(np.int16)
     assert np.abs(difference).max() <= 1
 
@@ -247,6 +249,7 @@ def test_the_parallel_sweep_lets_go_of_written_tiles(monkeypatch: pytest.MonkeyP
         for tile in original(jobs, workers):
             gc.collect()
             retained.append(sum(ref() is not None for ref in alive))
+            assert tile[1].angles_q is not None
             alive.append(weakref.ref(tile[1].angles_q))
             yield tile
 
@@ -335,6 +338,7 @@ def test_uncovered_pixels_are_open_sky_with_no_blocker() -> None:
         coverage=coverage,
     )
     outside = (slice(None), slice(None), slice(dsm.shape[1] // 2, None))
+    assert result.angles_q is not None
     assert_array_equal(result.angles_q[outside], 0)
     assert_array_equal(result.angles_noveg_q[outside], 0)
     assert_array_equal(result.blocker_class[outside], NO_BLOCKER)
@@ -347,6 +351,7 @@ def test_uncovered_pixels_are_open_sky_with_no_blocker() -> None:
         HorizonParams(max_distance_m=20.0, tile_size=48),
     )
     inside = (slice(None), slice(None), slice(None, dsm.shape[1] // 2))
+    assert full.angles_q is not None
     assert_array_equal(result.angles_q[inside], full.angles_q[inside])
     assert_array_equal(result.blocker_class[inside], full.blocker_class[inside])
     assert_array_equal(result.angles_noveg_q[inside], full.angles_noveg_q[inside])
@@ -462,6 +467,7 @@ def test_flat_terrain_is_all_sky() -> None:
     landcover = np.zeros((20, 20), dtype=np.uint8)
     params = HorizonParams(max_distance_m=10.0)
     result = compute_horizon_tiled(dsm, dtm, landcover, 1.0, params)
+    assert result.angles_q is not None
     assert not result.angles_q.any()
     assert (result.blocker_class == NO_BLOCKER).all()
 

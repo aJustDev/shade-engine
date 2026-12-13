@@ -73,7 +73,7 @@ from shade_core.artifacts import (
     load_metadata,
 )
 from shade_core.config import Bbox, CityConfig
-from shade_core.shade import OPAQUE_CANOPY_CAVEAT, Landcover, LeafHabit
+from shade_core.shade import LEAF_HABIT_CAVEAT, OPAQUE_CANOPY_CAVEAT, Landcover, LeafHabit
 from shade_core.solar import SunPosition, sun_position
 from shade_pipeline import strips
 from shade_pipeline.area import read_area, wgs84_geometry
@@ -1944,7 +1944,7 @@ def build_tiles(
         # other way to learn what the colours assume. Sibling of attribution
         # because it is the same kind of obligation -- what has to travel with
         # the picture for it to be honest.
-        "model_caveats": [OPAQUE_CANOPY_CAVEAT],
+        "model_caveats": [LEAF_HABIT_CAVEAT if by_cause else OPAQUE_CANOPY_CAVEAT],
         # The cadastre's credit joins the artifact's own: it is a condition of
         # using the layer, not a courtesy, and the viewer reads this list.
         "attribution": [*metadata.attribution, *extra_attribution],

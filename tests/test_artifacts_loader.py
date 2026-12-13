@@ -58,6 +58,7 @@ def artifact_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     result = compute_horizon_tiled(
         dsm, dtm, landcover, 1.0, HorizonParams(max_distance_m=MAX_DISTANCE_M)
     )
+    assert result.angles_q is not None
     transform = transform_from_bbox((0.0, 0.0, 120.0, 120.0), 1.0)
     crs = "EPSG:25830"
     write_cog(directory / artifacts.DSM_FILENAME, dsm.astype(np.float32), transform, crs)

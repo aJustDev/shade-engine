@@ -62,14 +62,16 @@ def _sun() -> SunPosition:
     return sun_position((south + north) / 2, (west + east) / 2, WINTER_NOON)
 
 
-def test_fields_compose_to_the_same_state_at_one_metre(built_city: Path) -> None:
+def test_fields_compose_to_the_same_state_at_one_metre(legacy_city: Path) -> None:
     """The parity that matters: same inputs, same answer, wherever it is decided.
 
     ``compute_state_raster`` still serves the routing graph at 1 m, so the two
     paths have to agree exactly when the tile path is evaluated on the
     artifacts' own grid. Any difference at this resolution would be a bug, not
-    a sub-pixel refinement.
+    a sub-pixel refinement. The legacy layout: the fields of a directory by
+    cause are ``cause_fields``, held against the state in the tiles tests.
     """
+    built_city = legacy_city
     sun = _sun()
     fields = read_shade_fields(built_city, sun)
     composed = compose_state(
@@ -82,9 +84,10 @@ def test_fields_compose_to_the_same_state_at_one_metre(built_city: Path) -> None
 
 
 def test_fields_read_the_same_distances_they_used_to_compute(
-    built_city: Path, tmp_path: Path
+    legacy_city: Path, tmp_path: Path
 ) -> None:
     """The render reads the roof and crown distances; they equal the computed ones."""
+    built_city = legacy_city
     write_mask_distances(built_city, tmp_path)
     computed = read_shade_fields(built_city, _sun())
     read = read_shade_fields(built_city, _sun(), tmp_path)

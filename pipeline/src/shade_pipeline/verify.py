@@ -30,11 +30,20 @@ a tree keeps them perfectly consistent while it does it. ``tree corroboration``
 holds the canopy mask against the city's published tree inventory, the only
 statement in the whole build that does not come from the LiDAR.
 
-Since fase 14 the horizons by leaf habit add the strongest invariant of all:
-the full horizon is the maximum of the vegetation-free, evergreen and
-deciduous ones, **exactly**, sector by sector (see
-``shade_pipeline.horizon.SweptCubes``). A band lost in any of the four cubes
-breaks it on every pixel that band touches.
+Since fase 14 there are two layouts (``shade_core.artifacts``). In the legacy
+one, beside ``horizon.tif``, the full horizon was the maximum of the
+vegetation-free, evergreen and deciduous ones, **exactly**, sector by sector
+(see ``shade_pipeline.horizon.SweptCubes``), and that identity is still
+checked wherever all four cubes exist. The layout by cause (ADR-034) no longer
+writes the full horizon, so the invariant that guarded the tree cubes goes
+with it. Two things stand in for it:
+
+- the angle/class invariant moves to the vegetation-free cube, whose classes
+  ``blocker_class.tif`` now holds, so a band lost there is caught as before;
+- the tree cubes have no classes to disagree with, so they get a check of
+  their own: **continuity between sectors** (:data:`LOST_BAND_RATIO`). A
+  skyline does not jump between two directions 5.6 deg apart, and a band
+  lost in storage is a band of zeros between two that are not.
 """
 
 from collections.abc import Callable
@@ -61,6 +70,7 @@ from shade_core.artifacts import (
     METADATA_FILENAME,
     TREE_INVENTORY_FILENAME,
     BuildMetadata,
+    horizon_anchor,
     load_metadata,
 )
 from shade_core.shade import Landcover, LeafHabit
@@ -100,21 +110,41 @@ deg), which flat rural sectors can populate; corruption scores far higher.
 Tunable if a real city proves the default too tight.
 """
 
+LOST_BAND_RATIO: Final = 0.10
+"""A band whose mean angle is below this share of its two neighbours' is lost.
+
+Only over neighbours that average at least :data:`LOST_BAND_FLOOR`: a cube
+that is nearly empty everywhere (the deciduous trees of a city with a handful
+of them) has no continuity to break, and losing one of its bands changes no
+verdict worth the name. Measured on ``barcelona-test`` (fase 14, step 9): the
+lowest ratio of a healthy band to its neighbours is in the milestone; a band
+lost in storage scores 0.
+"""
+LOST_BAND_FLOOR: Final = 1.0
+"""Least mean, in quantization steps, the neighbours need for the ratio to count."""
+
 _ANGLE_CUBES: Final = (
     HORIZON_NOVEG_FILENAME,
     HORIZON_EVERGREEN_FILENAME,
     HORIZON_DECIDUOUS_FILENAME,
 )
-"""The optional angle cubes beside ``horizon.tif``, checked when present."""
+"""The angle cubes besides ``horizon.tif``, checked when present."""
 
 ARTIFACT_FILENAMES: Final = (
     DSM_FILENAME,
     DTM_FILENAME,
     LANDCOVER_FILENAME,
     CANOPY_FILENAME,
-    HORIZON_FILENAME,
     BLOCKER_CLASS_FILENAME,
 )
+"""What every directory has, in either layout."""
+
+BY_CAUSE_REQUIRED: Final = (
+    HORIZON_NOVEG_FILENAME,
+    HORIZON_EVERGREEN_FILENAME,
+    LEAF_HABIT_FILENAME,
+)
+"""What a directory without ``horizon.tif`` must have instead: the layout by cause."""
 
 
 @dataclass(frozen=True)
@@ -156,10 +186,9 @@ def _check_layout(directory: Path, metadata: BuildMetadata) -> CheckResult:
         DTM_FILENAME: (1, "float32"),
         LANDCOVER_FILENAME: (1, "uint8"),
         CANOPY_FILENAME: (1, "uint8"),
-        HORIZON_FILENAME: (metadata.horizon.sectors, "uint8"),
         BLOCKER_CLASS_FILENAME: (metadata.horizon.sectors, "uint8"),
     }
-    for cube in (HORIZON_NOVEG_FILENAME, HORIZON_EVERGREEN_FILENAME, HORIZON_DECIDUOUS_FILENAME):
+    for cube in (HORIZON_FILENAME, *_ANGLE_CUBES):
         if (directory / cube).exists():
             expected[cube] = (metadata.horizon.sectors, "uint8")
     for single in (TREE_INVENTORY_FILENAME, LEAF_HABIT_FILENAME):
@@ -226,13 +255,17 @@ def _check_horizon_noveg(directory: Path, metadata: BuildMetadata, window_size: 
 def _check_horizon_blocker(
     directory: Path, metadata: BuildMetadata, window_size: int
 ) -> CheckResult:
-    """The angle/class invariant, accumulated per band over the whole raster."""
+    """The angle/class invariant, accumulated per band over the whole raster.
+
+    Against the cube the classes belong to: the full horizon in the legacy
+    layout, the vegetation-free one in the layout by cause.
+    """
     rows, cols = grid_shape(metadata.bbox, metadata.resolution_m)
     no_blocker = metadata.no_blocker_value
     sky_with_blocker = 0
     zero_with_blocker = np.zeros(metadata.horizon.sectors, dtype=np.int64)
     with (
-        rasterio.open(directory / HORIZON_FILENAME) as horizon,
+        rasterio.open(horizon_anchor(directory)) as horizon,
         rasterio.open(directory / BLOCKER_CLASS_FILENAME) as blocker,
     ):
         for window in _windows(rows, cols, window_size):
@@ -275,10 +308,13 @@ def _check_coverage(directory: Path, metadata: BuildMetadata, window_size: int) 
     leaked_angle = 0
     leaked_class = 0
     covered = 0
-    extra_cubes = [name for name in _ANGLE_CUBES if (directory / name).exists()]
+    anchor = horizon_anchor(directory)
+    extra_cubes = [
+        name for name in _ANGLE_CUBES if name != anchor.name and (directory / name).exists()
+    ]
     with (
         rasterio.open(directory / COVERAGE_FILENAME) as coverage,
-        rasterio.open(directory / HORIZON_FILENAME) as horizon,
+        rasterio.open(anchor) as horizon,
         rasterio.open(directory / BLOCKER_CLASS_FILENAME) as blocker,
     ):
         if (int(coverage.height), int(coverage.width)) != (rows, cols):
@@ -325,44 +361,53 @@ def _check_coverage(directory: Path, metadata: BuildMetadata, window_size: int) 
 def _check_horizon_by_habit(
     directory: Path, metadata: BuildMetadata, window_size: int
 ) -> CheckResult:
-    """The full horizon is the maximum of the three by obstacle, with no slack.
+    """The habit raster, and the full horizon as the maximum of the three when it exists.
 
-    Exact by construction (``shade_pipeline.horizon.SweptCubes``), so a single
-    disagreeing cell is corruption, not noise. Alongside it, two facts about
-    the habit raster: only vegetation has a habit, and all of it does; and a
-    deciduous cell inside the grid means the deciduous cube must exist (its
-    absence is only legitimate when the sweep found no deciduous cell).
+    Two facts about the habit raster hold in every directory by cause: only
+    vegetation has a habit, and all of it does; and a deciduous cell inside
+    the grid means the deciduous cube must exist (its absence is only
+    legitimate when the sweep found no deciduous cell).
+
+    Where ``horizon.tif`` also exists (a directory of the transition), it must
+    be the maximum of the vegetation-free, evergreen and deciduous horizons
+    with no slack: exact by construction (``shade_pipeline.horizon.SweptCubes``),
+    so a single disagreeing cell is corruption, not noise.
     """
     rows, cols = grid_shape(metadata.bbox, metadata.resolution_m)
     has_deciduous_cube = (directory / HORIZON_DECIDUOUS_FILENAME).exists()
+    has_full = (directory / HORIZON_FILENAME).exists()
     off = 0
     habit_off_vegetation = 0
     vegetation_without_habit = 0
     deciduous_cells = 0
     with (
-        rasterio.open(directory / HORIZON_FILENAME) as horizon,
         rasterio.open(directory / HORIZON_NOVEG_FILENAME) as noveg,
         rasterio.open(directory / HORIZON_EVERGREEN_FILENAME) as evergreen,
         rasterio.open(directory / LEAF_HABIT_FILENAME) as habit_src,
         rasterio.open(directory / LANDCOVER_FILENAME) as landcover_src,
     ):
+        horizon = rasterio.open(directory / HORIZON_FILENAME) if has_full else None
         deciduous = (
-            rasterio.open(directory / HORIZON_DECIDUOUS_FILENAME) if has_deciduous_cube else None
+            rasterio.open(directory / HORIZON_DECIDUOUS_FILENAME)
+            if has_deciduous_cube and has_full
+            else None
         )
         try:
             for window in _windows(rows, cols, window_size):
-                expected = np.maximum(noveg.read(window=window), evergreen.read(window=window))
-                if deciduous is not None:
-                    np.maximum(expected, deciduous.read(window=window), out=expected)
-                off += int((horizon.read(window=window) != expected).any(axis=0).sum())
+                if horizon is not None:
+                    expected = np.maximum(noveg.read(window=window), evergreen.read(window=window))
+                    if deciduous is not None:
+                        np.maximum(expected, deciduous.read(window=window), out=expected)
+                    off += int((horizon.read(window=window) != expected).any(axis=0).sum())
                 habit = habit_src.read(1, window=window)
                 vegetation = landcover_src.read(1, window=window) == Landcover.VEGETATION
                 habit_off_vegetation += int(((habit != LeafHabit.NONE) & ~vegetation).sum())
                 vegetation_without_habit += int(((habit == LeafHabit.NONE) & vegetation).sum())
                 deciduous_cells += int((habit == LeafHabit.DECIDUOUS).sum())
         finally:
-            if deciduous is not None:
-                deciduous.close()
+            for opened in (horizon, deciduous):
+                if opened is not None:
+                    opened.close()
     problems: list[str] = []
     if off:
         problems.append(
@@ -376,6 +421,43 @@ def _check_horizon_by_habit(
     if deciduous_cells and not has_deciduous_cube:
         problems.append(f"{deciduous_cells} deciduous px but no {HORIZON_DECIDUOUS_FILENAME}")
     return CheckResult("horizon by habit", "; ".join(problems) or None)
+
+
+def _check_band_continuity(
+    directory: Path, metadata: BuildMetadata, window_size: int
+) -> CheckResult:
+    """No angle cube has a band that falls out of line with its two neighbours.
+
+    The mean of every band over the computed pixels, then each band against
+    the mean of the bands on either side (sectors wrap: the last neighbours
+    the first). A storage failure that zeroes a band leaves it at 0 between
+    two that are not; a healthy band never drops to a tenth of its
+    neighbours, because a skyline is continuous in azimuth. See
+    :data:`LOST_BAND_RATIO` and :data:`LOST_BAND_FLOOR` for the thresholds.
+
+    Run on every angle cube present, but it only matters for the ones no
+    other check reads: the tree cubes of a directory by cause.
+    """
+    rows, cols = grid_shape(metadata.bbox, metadata.resolution_m)
+    sectors = metadata.horizon.sectors
+    computed = metadata.coverage.covered_px if metadata.coverage is not None else rows * cols
+    problems: list[str] = []
+    for name in (HORIZON_FILENAME, *_ANGLE_CUBES):
+        if not (directory / name).exists():
+            continue
+        sums = np.zeros(sectors, dtype=np.float64)
+        with rasterio.open(directory / name) as cube:
+            for window in _windows(rows, cols, window_size):
+                sums += cube.read(window=window).sum(axis=(1, 2), dtype=np.float64)
+        means = sums / float(computed)
+        neighbours = (np.roll(means, 1) + np.roll(means, -1)) / 2.0
+        lost = (neighbours >= LOST_BAND_FLOOR) & (means < LOST_BAND_RATIO * neighbours)
+        if lost.any():
+            bands = ", ".join(str(int(band) + 1) for band in np.flatnonzero(lost))
+            problems.append(
+                f"{name}: band(s) {bands} far below their neighbours -- the cube likely lost data"
+            )
+    return CheckResult("band continuity", "; ".join(problems) or None)
 
 
 def _check_tree_corroboration(directory: Path, metadata: BuildMetadata) -> CheckResult:
@@ -492,7 +574,12 @@ def verify_artifacts(
         return [CheckResult("metadata", f"{METADATA_FILENAME}: {exc}")]
     results = [CheckResult("metadata")]
 
-    missing = [name for name in ARTIFACT_FILENAMES if not (directory / name).exists()]
+    required = (
+        ARTIFACT_FILENAMES
+        if (directory / HORIZON_FILENAME).exists()
+        else (*ARTIFACT_FILENAMES, *BY_CAUSE_REQUIRED)
+    )
+    missing = [name for name in required if not (directory / name).exists()]
     if missing:
         results.append(CheckResult("files", f"missing: {', '.join(missing)}"))
         return results
@@ -508,7 +595,7 @@ def verify_artifacts(
 
     echo("verifying horizon-blocker invariant")
     results.append(_check_horizon_blocker(directory, metadata, window_size))
-    if (directory / HORIZON_NOVEG_FILENAME).exists():
+    if all((directory / name).exists() for name in (HORIZON_FILENAME, HORIZON_NOVEG_FILENAME)):
         echo("verifying horizon-noveg invariant")
         results.append(_check_horizon_noveg(directory, metadata, window_size))
     if all(
@@ -517,6 +604,8 @@ def verify_artifacts(
     ):
         echo("verifying horizons by habit")
         results.append(_check_horizon_by_habit(directory, metadata, window_size))
+    echo("verifying band continuity")
+    results.append(_check_band_continuity(directory, metadata, window_size))
     if (directory / COVERAGE_FILENAME).exists():
         echo("verifying computation area")
         results.append(_check_coverage(directory, metadata, window_size))

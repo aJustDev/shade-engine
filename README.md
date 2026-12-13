@@ -30,9 +30,15 @@ taken from the surface model, so a point under a tree canopy is judged from
 under it and not from above it. Placing the observer on the surface model
 instead would put them on top of the tree, or on the roof.
 
-**What casts the shade** comes for free: the sweep already knows which cell
-blocks each sector, so its land-cover class is stored alongside the angle. A
-query is one pixel read, not a runtime ray-march.
+**What casts the shade** is answered by splitting the horizon by obstacle. The
+same sweep builds three cubes: one over the surface with every tree lowered to
+the ground (buildings and terrain), and one for the tree columns of each leaf
+habit, evergreen and deciduous. A point is in shade when any of them hides the
+sun -- the deciduous one only on dates when those trees are in leaf -- so tree
+shade is exact even where a building would shade the point too. For the
+tree-free cube the sweep also stores which land-cover class raised each
+sector, which tells a building from a hillside. A query is one pixel read, not
+a runtime ray-march.
 
 ## Repository layout
 
@@ -132,23 +138,24 @@ routing all live. Field validation against photographs is still pending.
 
 ## Known limitations
 
-**Crowns are modelled as opaque all year round.** A pixel under the canopy mask
-is reported as shaded whenever the sun is up, and the horizon cube stores the
-crown as a solid column. Under a deciduous tree in winter both are wrong in the
-same direction: the engine promises shade that the bare branches do not cast.
-
-Measured on the Montilla test crop: on the winter solstice a point under a crown
-is reported shaded for all 9.5 hours of daylight, where the same skyline with
-the vegetation removed would give 2.7. How much of that gap is real error
-depends on the deciduous fraction of a city's canopy, which the engine does not
-know -- so this is declared and not corrected. Fixing it needs a second horizon
-cube built over a winter surface, and that needs per-tree species attribution
-the artifacts do not carry today.
+**Crowns are opaque while in leaf, and evergreen unless the inventory says
+otherwise.** Each vegetation cell takes the leaf habit of the nearest tree in
+the city's inventory (within 8 m), else the majority of its patch, else
+evergreen by declared default; species map to habits through a versioned
+table (for Barcelona, built from the city's Atles de la Biodiversitat). A
+deciduous crown lets the sun through outside the city's leaf calendar, which
+is binary and the same for every species. Three things remain approximate:
+a crown in leaf is a solid column, where a real one lets some light through;
+the calendar ignores species and weather; and wherever the inventory does not
+reach -- and in every city without one -- a plane tree in January still shades.
 
 The API says so where it matters: `/v1/shade` and `/v1/shade/timeline` return a
 `caveats` field, populated exactly when the vegetation is the only thing holding
 the shade (`shade_type: "vegetation"`), and `GET /v1/cities/{id}` always carries
-it. Tile clients get the same string in the manifest's `model_caveats`.
+it. Tile clients get the same string in the manifest's `model_caveats`. Both
+endpoints take `leaves=true|false`; without it, the city's calendar decides by
+date. Cities whose artifacts predate this model still answer with crowns
+opaque all year, and say so in the same field.
 
 ## Data sources and attribution
 

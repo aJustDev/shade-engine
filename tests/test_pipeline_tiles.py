@@ -115,6 +115,8 @@ _STATE_OF_RESULT = {
     (ShadeState.SHADE, ShadeType.VEGETATION): STATE_SHADE_VEGETATION,
     (ShadeState.SHADE, ShadeType.BOTH): STATE_SHADE_BOTH,
     (ShadeState.SHADE, None): STATE_SHADE_OTHER,
+    # The raster has no state for the relief; it stays with "other".
+    (ShadeState.SHADE, ShadeType.TERRAIN): STATE_SHADE_OTHER,
 }
 
 
@@ -244,20 +246,8 @@ def test_state_raster_canopy_overrides_sun(built_city: Path, tmp_path: Path) -> 
     assert int(state[row, col]) == STATE_SHADE_VEGETATION
 
 
-def _legacy_copy(built_city: Path, target: Path) -> Path:
-    """The fixture as an artifact from before fase 14: no skylines by cause."""
-    shutil.copytree(built_city, target)
-    for name in (
-        artifacts.HORIZON_EVERGREEN_FILENAME,
-        artifacts.HORIZON_DECIDUOUS_FILENAME,
-        artifacts.LEAF_HABIT_FILENAME,
-    ):
-        (target / name).unlink(missing_ok=True)
-    return target
-
-
 def test_state_raster_splits_vegetation_by_the_counterfactual(
-    built_city: Path, tmp_path: Path
+    legacy_city: Path, tmp_path: Path
 ) -> None:
     """Same crown, two answers, decided by what the sky looks like without it.
 
@@ -267,8 +257,8 @@ def test_state_raster_splits_vegetation_by_the_counterfactual(
     answer, and they still load; the answer by cause is the next test.
     """
     sun = sun_position(CORDOBA_LAT, CORDOBA_LON, WINTER_NOON)
+    built_city = legacy_city
     row, col = _shaded_by_building(built_city, sun)
-    built_city = _legacy_copy(built_city, tmp_path / "legacy")
 
     both = tmp_path / "both"
     shutil.copytree(built_city, both)
@@ -882,9 +872,15 @@ def _job(
     strip_rows: int | None = None,
     when: datetime | None = None,
     static: str | None = None,
-    by_cause: bool = False,
+    by_cause: bool | None = None,
 ) -> RenderJob:
-    """A render job over ``target``, built as ``build_tiles`` builds them."""
+    """A render job over ``target``, built as ``build_tiles`` builds them.
+
+    ``by_cause`` defaults to the layout of the directory, as ``build_tiles``
+    decides it.
+    """
+    if by_cause is None:
+        by_cause = (target / artifacts.HORIZON_EVERGREEN_FILENAME).exists()
     metadata = artifacts.load_metadata(target)
     west, south, east, north = bounds_wgs84(metadata.crs, metadata.bbox)
     sun = None
@@ -978,7 +974,7 @@ def _units(
     tiles_dir: Path,
     work_dir: Path | None = None,
     strip_rows: int | None = None,
-    by_cause: bool = False,
+    by_cause: bool | None = None,
 ) -> list[RenderJob]:
     """The instant and the three static sets of one render."""
     common = {"work_dir": work_dir, "strip_rows": strip_rows, "by_cause": by_cause}
@@ -993,7 +989,7 @@ def _units(
 @pytest.mark.parametrize("strip_rows", [1, 7, 64, None])
 @pytest.mark.parametrize(
     ("city", "by_cause"),
-    [("legacy_city", False), ("masked_city", False), ("built_city", True), ("grove_city", True)],
+    [("legacy_city", False), ("masked_city", True), ("built_city", True), ("grove_city", True)],
 )
 def test_strips_render_the_same_bytes(
     city: str,
@@ -1031,11 +1027,11 @@ def test_strips_render_the_same_bytes(
 
 
 def test_strips_without_the_noveg_cube_render_the_same_bytes(
-    built_city: Path, tmp_path: Path
+    legacy_city: Path, tmp_path: Path
 ) -> None:
     """Artifacts from before ADR-017 take the fallback, by strips as well."""
     target = tmp_path / "city"
-    shutil.copytree(built_city, target)
+    shutil.copytree(legacy_city, target)
     (target / artifacts.HORIZON_NOVEG_FILENAME).unlink()
     strips_dir, whole_dir = tmp_path / "strips", tmp_path / "whole"
     strips_dir.mkdir()

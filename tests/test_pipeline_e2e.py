@@ -4,6 +4,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pytest
 import rasterio
 from numpy.testing import assert_allclose
@@ -31,9 +32,10 @@ ARTIFACT_FILES = (
     artifacts.DTM_FILENAME,
     artifacts.LANDCOVER_FILENAME,
     artifacts.CANOPY_FILENAME,
-    artifacts.HORIZON_FILENAME,
     artifacts.HORIZON_NOVEG_FILENAME,
+    artifacts.HORIZON_EVERGREEN_FILENAME,
     artifacts.BLOCKER_CLASS_FILENAME,
+    artifacts.LEAF_HABIT_FILENAME,
     artifacts.METADATA_FILENAME,
 )
 
@@ -53,6 +55,9 @@ horizon_max_distance_m: 20
 def test_build_writes_all_artifacts(built_city: Path) -> None:
     for name in ARTIFACT_FILES:
         assert (built_city / name).exists(), name
+    # The layout by cause (ADR-034): the full horizon is the maximum of the
+    # three by obstacle, and nobody sweeps it any more.
+    assert not (built_city / artifacts.HORIZON_FILENAME).exists()
     metadata = artifacts.load_metadata(built_city)
     assert metadata.city_id == "cube"
     assert metadata.inputs[0].points == synthetic.SIZE * synthetic.SIZE
@@ -91,13 +96,21 @@ def test_a_source_without_a_date_does_not_widen_the_span() -> None:
 
 
 def test_loaded_horizon_matches_reference_crop(built_city: Path) -> None:
-    """LAZ -> rasters -> sweep -> COG -> loader stays within quantization error."""
-    grid = artifacts.load_horizon(built_city / artifacts.HORIZON_FILENAME)
+    """LAZ -> rasters -> sweep -> COG -> loader stays within quantization error.
+
+    The full horizon of the oracle against the maximum of the cubes by
+    obstacle, which is what it is by construction (ADR-034).
+    """
+    grid = artifacts.load_horizon(built_city / artifacts.HORIZON_NOVEG_FILENAME)
+    full = np.maximum(
+        grid.angles_deg,
+        artifacts.load_horizon(built_city / artifacts.HORIZON_EVERGREEN_FILENAME).angles_deg,
+    )
     dsm, dtm = synthetic.cube_scene()
     reference = compute_horizon_reference(dsm, dtm, 1.0, max_distance_m=20.0)
     assert grid.origin == (synthetic.UTM_ORIGIN[0] + 20.0, synthetic.UTM_ORIGIN[1] + 100.0)
     assert_allclose(
-        grid.angles_deg,
+        full,
         reference.angles_deg[:, 20:100, 20:100],
         atol=90.0 / 255.0 / 2.0 + 1e-4,
     )
@@ -131,7 +144,7 @@ def test_build_masks_everything_outside_the_computation_area(masked_city: Path) 
 
     # Outside the area the cubes say "nothing raises this sector, and nothing
     # is the raiser": the only pair that satisfies the artifact invariants.
-    with rasterio.open(masked_city / artifacts.HORIZON_FILENAME) as src:
+    with rasterio.open(masked_city / artifacts.HORIZON_NOVEG_FILENAME) as src:
         assert not src.read(1)[:, 41:].any()
     with rasterio.open(masked_city / artifacts.BLOCKER_CLASS_FILENAME) as src:
         assert (src.read(1)[:, 41:] == NO_BLOCKER).all()
@@ -168,7 +181,7 @@ def test_cli_smoke(tmp_path: Path) -> None:
     assert "swept tile [1/1]" in result.output
     assert "binning done in" in result.output
     assert "horizon sweep done in" in result.output
-    assert "horizon.tif written (" in result.output
+    assert "horizon_noveg.tif written (" in result.output
     assert "build done in" in result.output
     assert "of artifacts)" in result.output
     for name in ARTIFACT_FILES:

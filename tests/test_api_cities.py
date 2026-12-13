@@ -2,7 +2,7 @@
 
 from fastapi.testclient import TestClient
 
-from shade_core.shade import OPAQUE_CANOPY_CAVEAT
+from shade_core.shade import LEAF_HABIT_CAVEAT
 
 
 def test_lists_only_built_cities(client: TestClient) -> None:
@@ -48,8 +48,10 @@ def test_city_detail_always_declares_the_model_caveats(client: TestClient) -> No
     query that happened to land under a tree.
     """
     body = client.get("/v1/cities/cube").json()
-    assert body["caveats"] == [OPAQUE_CANOPY_CAVEAT]
-    assert "opaque" in OPAQUE_CANOPY_CAVEAT
+    # The fixture is built by cause, so the caveat is the one of the leaves by
+    # date; a city not yet rebuilt would still get the opaque-canopy one.
+    assert body["caveats"] == [LEAF_HABIT_CAVEAT]
+    assert "opaque while in leaf" in LEAF_HABIT_CAVEAT
 
 
 def test_unknown_city_is_404(client: TestClient) -> None:

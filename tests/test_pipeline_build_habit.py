@@ -1,10 +1,13 @@
 """A build with a species inventory: the habit raster, the two cubes, the record."""
 
+import shutil
 from pathlib import Path
 
 import pytest
 import rasterio
 
+import laz_fixture
+import synthetic
 from conftest import (
     CUBE_CITY,
     GROVE_BLOCK,
@@ -126,6 +129,8 @@ def test_the_raster_and_the_point_engine_agree_with_and_without_leaves(
         (ShadeState.SHADE, ShadeType.VEGETATION): STATE_SHADE_VEGETATION,
         (ShadeState.SHADE, ShadeType.BOTH): STATE_SHADE_BOTH,
         (ShadeState.SHADE, None): STATE_SHADE_OTHER,
+        # The raster has no state for the relief; it stays with "other".
+        (ShadeState.SHADE, ShadeType.TERRAIN): STATE_SHADE_OTHER,
     }
     sun = sun_position(
         37.88, -4.78, datetime(2026, 12, 21, hour, 0, tzinfo=ZoneInfo("Europe/Madrid"))
@@ -156,3 +161,22 @@ def test_the_raster_and_the_point_engine_agree_with_and_without_leaves(
                 if int(state[row, col]) != expected:
                     mismatches.append((row, col, leaves, expected, int(state[row, col])))
     assert not mismatches, mismatches[:10]
+
+
+def test_a_rebuild_leaves_no_file_of_the_last_layout(legacy_city: Path, tmp_path: Path) -> None:
+    """Rebuilt by cause over a legacy directory, the old full horizon goes.
+
+    Left behind, ``horizon.tif`` would sit beside blocker classes that are no
+    longer its own, and every reader takes a file's presence as a promise:
+    that is how the first rebuild of ``barcelona-test`` failed its verify.
+    """
+    output_root = tmp_path / "data"
+    shutil.copytree(legacy_city, output_root / "cube" / "v1")
+    assert (output_root / "cube" / "v1" / artifacts.HORIZON_FILENAME).exists()
+    lidar_dir = tmp_path / "lidar"
+    lidar_dir.mkdir()
+    laz_fixture.write_cube_laz(lidar_dir / "cube.laz", origin=synthetic.UTM_ORIGIN)
+
+    rebuilt = build_city(CUBE_CITY, LocalDirectory(lidar_dir), output_root)
+    assert not (rebuilt / artifacts.HORIZON_FILENAME).exists()
+    assert (rebuilt / artifacts.LEAF_HABIT_FILENAME).exists()

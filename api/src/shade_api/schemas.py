@@ -56,9 +56,11 @@ class ShadeOut(BaseModel):
     in_shade: bool = Field(description="True exactly when state is 'shade'")
     shade_type: ShadeType | None = Field(
         description=(
-            "What casts the shade: 'building', 'vegetation' when only the trees "
-            "hold it, or 'both' when a crown covers the point and the skyline "
-            "would shade it anyway. Null in sun, at night or when unknown"
+            "What casts the shade: 'building'; 'terrain' when the relief holds "
+            "it; 'vegetation' when only the trees hold it; or 'both' when the "
+            "trees shade it and the buildings or the relief would anyway. Null "
+            "in sun, at night or when unknown. Cities not yet rebuilt by cause "
+            "never answer 'terrain', and their 'both' needs a crown overhead"
         )
     )
     leaves: bool = Field(
@@ -73,8 +75,9 @@ class ShadeOut(BaseModel):
         default_factory=list,
         description=(
             "Modelling assumptions that bear on THIS verdict. Present when "
-            "shade_type is 'vegetation', because crowns are modelled as opaque "
-            "all year and a leafless winter tree would not shade this point. "
+            "shade_type is 'vegetation': crowns are modelled as opaque while in "
+            "leaf, and as evergreen where the city's tree inventory does not "
+            "name them (all year round in cities not yet rebuilt by cause). "
             "Empty under 'both', where the skyline shades it anyway"
         ),
     )
@@ -115,8 +118,8 @@ class TimelineOut(BaseModel):
         default_factory=list,
         description=(
             "Modelling assumptions that bear on this day. Present when any "
-            "interval is held by vegetation alone: those hours are the ones a "
-            "leafless winter tree would not deliver"
+            "interval is held by vegetation alone: those hours rest on the "
+            "crowns' leaf habit and the leaf calendar"
         ),
     )
     attribution: list[str]

@@ -11,9 +11,21 @@ north-up rasters with square pixels in the city's projected CRS, transform
 ``(res, 0, x_min, 0, -res, y_max)`` -- the same (x_min, y_max) origin and
 southward rows as :class:`shade_core.horizon.HorizonGrid`. Band k+1 of the
 horizon and blocker-class cubes is sector k (azimuth ``k * 360 / sectors``,
-0 = North, clockwise). ``horizon.tif`` stores uint8-quantized angles; the
-dequantization scale travels in its ``angle_max_deg`` tag so the file stays
+0 = North, clockwise). The cubes store uint8-quantized angles; the
+dequantization scale travels in their ``angle_max_deg`` tag so the files stay
 self-describing.
+
+Two layouts of the horizon, and both readers accept either:
+
+- **by cause** (ADR-034, every build since fase 14): ``horizon_noveg.tif``,
+  ``horizon_evergreen.tif``, ``horizon_deciduous.tif`` when there are
+  deciduous trees, and ``blocker_class.tif`` with the classes of the
+  vegetation-free horizon. There is no ``horizon.tif``: the full skyline is
+  the maximum of the other three, and no verdict asks for it. The
+  vegetation-free horizon is the georeference anchor and the scene's
+  ``horizon``.
+- **legacy** (until every city is rebuilt): ``horizon.tif`` with the classes
+  of its argmax, and ``horizon_noveg.tif`` when the build was recent enough.
 """
 
 import json
@@ -248,11 +260,22 @@ def load_metadata(artifact_dir: str | Path) -> BuildMetadata:
 
 
 def load_horizon(path: str | Path) -> HorizonGrid:
-    """Dequantize ``horizon.tif`` into a float32 :class:`HorizonGrid`."""
+    """Dequantize a horizon cube into a float32 :class:`HorizonGrid`."""
     data, resolution_m, origin, tags = _read_north_up(path)
     angle_max_deg = float(tags["angle_max_deg"])
     angles = data.astype(np.float32) * np.float32(angle_max_deg / 255.0)
     return HorizonGrid(angles_deg=angles, resolution_m=resolution_m, origin=origin)
+
+
+def horizon_anchor(artifact_dir: str | Path) -> Path:
+    """The horizon cube every other raster's georeference is checked against.
+
+    ``horizon.tif`` in the legacy layout, ``horizon_noveg.tif`` in the layout
+    by cause, which has no full horizon (see the module docstring).
+    """
+    directory = Path(artifact_dir)
+    full = directory / HORIZON_FILENAME
+    return full if full.exists() else directory / HORIZON_NOVEG_FILENAME
 
 
 def load_coverage(artifact_dir: str | Path) -> npt.NDArray[np.bool_] | None:
@@ -277,14 +300,16 @@ def load_scene(artifact_dir: str | Path) -> ShadeScene:
     tall enough to stand under, per the pipeline's height threshold and
     speckle sieve (params recorded as COG tags; see shade_pipeline.canopy).
 
+    Either layout (see the module docstring). In the legacy one,
     ``horizon_noveg.tif`` is optional: artifacts built before it existed load
-    fine and simply never report :attr:`ShadeType.BOTH`. So are the skylines
-    by leaf habit and ``leaf_habit.tif`` (fase 14): without them the scene
-    answers the way it did before.
+    fine and simply never report :attr:`ShadeType.BOTH`. In the layout by
+    cause the scene's ``horizon`` *is* the vegetation-free grid, the same
+    object as ``horizon_noveg``.
     """
     directory = Path(artifact_dir)
     metadata = load_metadata(directory)
-    horizon = load_horizon(directory / HORIZON_FILENAME)
+    anchor = horizon_anchor(directory)
+    horizon = load_horizon(anchor)
     georef = (horizon.resolution_m, horizon.origin)
 
     landcover = _read_single_band(directory / LANDCOVER_FILENAME, georef).astype(np.uint8)
@@ -294,12 +319,13 @@ def load_scene(artifact_dir: str | Path) -> ShadeScene:
     canopy: npt.NDArray[np.bool_] = _read_single_band(_canopy_path(directory), georef) != 0
     horizon_noveg = None
     noveg_path = directory / HORIZON_NOVEG_FILENAME
-    if noveg_path.exists():
+    if anchor == noveg_path:
+        horizon_noveg = horizon
+    elif noveg_path.exists():
         horizon_noveg = load_horizon(noveg_path)
         if (horizon_noveg.resolution_m, horizon_noveg.origin) != georef:
             raise ValueError(
-                f"{noveg_path}: georeference does not match {HORIZON_FILENAME}; "
-                "mixed artifact versions?"
+                f"{noveg_path}: georeference does not match {anchor.name}; mixed artifact versions?"
             )
     by_habit: dict[str, HorizonGrid | None] = {}
     for key, name in (
@@ -311,7 +337,7 @@ def load_scene(artifact_dir: str | Path) -> ShadeScene:
         grid = by_habit[key]
         if grid is not None and (grid.resolution_m, grid.origin) != georef:
             raise ValueError(
-                f"{path}: georeference does not match {HORIZON_FILENAME}; mixed artifact versions?"
+                f"{path}: georeference does not match {anchor.name}; mixed artifact versions?"
             )
     habit_path = directory / LEAF_HABIT_FILENAME
     leaf_habit = (
@@ -350,10 +376,11 @@ class SceneReader:
     The default block of 64 divides the 512-px internal COG tile, so an
     aligned block never straddles two tiles. Memory stays bounded by the
     LRU. The cubes stay as their uint8 quanta and are dequantized one profile
-    at a time (``HorizonGrid.scale``): with the four horizons of fase 14 a
-    block is 4 x 64 sectors x 64 x 64 bytes plus classes, habit and canopy,
-    ~1.3 MiB, ~84 MiB per city at the default ``max_blocks=64``. In float32
-    the same block would be ~4.3 MiB, against a container limit of 1 GB.
+    at a time (``HorizonGrid.scale``): with the three horizons of the layout
+    by cause a block is 3 x 64 sectors x 64 x 64 bytes plus classes, habit
+    and canopy, ~1.1 MiB, ~68 MiB per city at the default ``max_blocks=64``.
+    In float32 the same block would be ~3.3 MiB, against a container limit of
+    1 GB.
 
     :meth:`scene_for` returns the *pixel center* to query alongside the
     scene. The engine re-derives (row, col) from coordinates against the
@@ -373,13 +400,19 @@ class SceneReader:
     ) -> None:
         directory = Path(artifact_dir)
         self.metadata = load_metadata(directory)
-        self._horizon = rasterio.open(directory / HORIZON_FILENAME)
+        anchor = horizon_anchor(directory)
+        self._horizon = rasterio.open(anchor)
         self._blocker = rasterio.open(directory / BLOCKER_CLASS_FILENAME)
         self._canopy = rasterio.open(_canopy_path(directory))
-        # Optional so the API can be deployed either side of a rebuild: without
-        # it every verdict is what it was before, minus the BOTH refinement.
+        # Optional in the legacy layout so the API can be deployed either side
+        # of a rebuild: without it every verdict is what it was before, minus
+        # the BOTH refinement. In the layout by cause it is the anchor itself.
         noveg_path = directory / HORIZON_NOVEG_FILENAME
-        self._noveg = rasterio.open(noveg_path) if noveg_path.exists() else None
+        self._noveg: rasterio.DatasetReader | None
+        if anchor == noveg_path:
+            self._noveg = self._horizon
+        else:
+            self._noveg = rasterio.open(noveg_path) if noveg_path.exists() else None
         # The skylines by cause of fase 14, optional for the same reason: the
         # API serves directories from either side of the rebuild.
         self._by_cause = {
@@ -391,13 +424,13 @@ class SceneReader:
             )
             if (directory / name).exists()
         }
-        georef = _georef_of(self._horizon, directory / HORIZON_FILENAME)
+        georef = _georef_of(self._horizon, anchor)
         companions = [
             (self._blocker, BLOCKER_CLASS_FILENAME),
             (self._canopy, CANOPY_FILENAME),
             *((src, name) for name, src in self._by_cause.items()),
         ]
-        if self._noveg is not None:
+        if self._noveg is not None and self._noveg is not self._horizon:
             companions.append((self._noveg, HORIZON_NOVEG_FILENAME))
         for src, name in companions:
             if _georef_of(src, directory / name) != georef:
@@ -447,13 +480,18 @@ class SceneReader:
                     f"{path}: georeference does not match the horizon's; mixed artifact versions?"
                 )
             if (int(src.height), int(src.width)) != (self._rows, self._cols):
-                raise ValueError(f"{path}: shape does not match {HORIZON_FILENAME}")
+                raise ValueError(f"{path}: shape does not match the horizon's")
             mask: npt.NDArray[np.bool_] = src.read(1) != 0
         return mask
 
     @property
     def cached_blocks(self) -> int:
         return len(self._blocks)
+
+    @property
+    def by_cause(self) -> bool:
+        """Whether the scenes answer by cause, the same test as :func:`is_shaded`'s."""
+        return self._noveg is not None and HORIZON_EVERGREEN_FILENAME in self._by_cause
 
     def contains(self, x: float, y: float) -> bool:
         """True when (x, y) has data: on the grid, and inside the computation area.
@@ -532,7 +570,7 @@ class SceneReader:
 
         grid = grid_of(self._horizon)
         assert grid is not None
-        grid_noveg = grid_of(self._noveg)
+        grid_noveg = grid if self._noveg is self._horizon else grid_of(self._noveg)
         habit_src = self._by_cause.get(LEAF_HABIT_FILENAME)
         sector_classes = self._blocker.read(window=window).astype(np.uint8)
         # read()[0] instead of read(1): rasterio's single-band path reshapes in
@@ -553,7 +591,7 @@ class SceneReader:
         self._horizon.close()
         self._blocker.close()
         self._canopy.close()
-        if self._noveg is not None:
+        if self._noveg is not None and self._noveg is not self._horizon:
             self._noveg.close()
         for src in self._by_cause.values():
             src.close()

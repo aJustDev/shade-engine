@@ -128,25 +128,20 @@ def masked_city(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return build_city(config, LocalDirectory(lidar_dir), root / "data")
 
 
-BY_CAUSE_FILENAMES = ("horizon_evergreen.tif", "horizon_deciduous.tif", "leaf_habit.tif")
-
-
-def legacy_copy(artifact_dir: Path, target: Path) -> Path:
-    """An artifact directory as it was before fase 14: no skylines by cause."""
-    shutil.copytree(artifact_dir, target)
-    for name in BY_CAUSE_FILENAMES:
-        (target / name).unlink(missing_ok=True)
-    return target
-
-
 @pytest.fixture(scope="session")
-def legacy_city(built_city: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """``built_city`` without the skylines by cause: what every city on disk is until rebuilt.
+def legacy_city(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """``built_city`` in the layout before fase 14: what every city on disk is until rebuilt.
 
-    The tiles of such a directory are the two disjoint sets of schema 2, and
-    that path stays until every city is rebuilt (fase 14, step 10).
+    The full horizon with the classes of its argmax, the vegetation-free one,
+    and no skylines by cause (``build_city(by_cause=False)``). The tiles of
+    such a directory are the two disjoint sets of schema 2, and that path
+    stays until every city is rebuilt (fase 14, step 10).
     """
-    return legacy_copy(built_city, tmp_path_factory.mktemp("legacy_city") / "cube" / "v1")
+    root = tmp_path_factory.mktemp("legacy_city")
+    lidar_dir = root / "lidar"
+    lidar_dir.mkdir()
+    laz_fixture.write_cube_laz(lidar_dir / "cube.laz", origin=synthetic.UTM_ORIGIN)
+    return build_city(CUBE_CITY, LocalDirectory(lidar_dir), root / "data", by_cause=False)
 
 
 GROVE_DECIDUOUS_CROWN = (40.0, 48.0, 40.0, 48.0)  # x0, x1, y0, y1 in scene metres

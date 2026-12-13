@@ -86,6 +86,32 @@ engine does not know -- hence a caveat and not a correction.
 It applies exactly where the vegetation is the only thing holding the shade,
 i.e. :attr:`ShadeType.VEGETATION`. Under :attr:`ShadeType.BOTH` the skyline
 shades the point anyway and saying this would be noise.
+
+Since fase 14 it is the caveat of the artifacts built *before* the skylines by
+cause, which still serve until every city is rebuilt; a scene by cause carries
+:data:`LEAF_HABIT_CAVEAT` instead.
+"""
+
+LEAF_HABIT_CAVEAT: Final = (
+    "Crowns are modelled as opaque while in leaf. Deciduous trees drop their "
+    "leaves on the city's leaf calendar, but only where its tree inventory "
+    "names them: any other crown is taken as evergreen, and may be bare in "
+    "winter."
+)
+"""What is left of the opaque-canopy assumption once the leaves follow the date.
+
+A scene by cause (fase 14, ADR-034) lets the sun through a deciduous crown
+outside the leaf calendar, so the winter error :data:`OPAQUE_CANOPY_CAVEAT`
+warned about is gone where the inventory reaches. Three things remain, and the
+caveat names them because none of them shows on the map:
+
+- a crown in leaf is opaque, where a real one lets some light through;
+- the calendar is binary and the same for every species of the city;
+- a crown with no inventoried tree within reach of it, and every crown of a
+  city without an inventory, is evergreen by declared default: there, a plane
+  tree in January still shades.
+
+Same rule as the other caveat: only under :attr:`ShadeType.VEGETATION`.
 """
 
 
@@ -100,6 +126,15 @@ class ShadeType(StrEnum):
     VEGETATION = "vegetation"
     BOTH = "both"
     """Vegetation blocks the sun here, and so would the skyline without it."""
+    TERRAIN = "terrain"
+    """The relief holds it: a hillside, with no building or tree in the way.
+
+    Only scenes by cause tell it apart (fase 14): their blocker classes are
+    taken on the vegetation-free surface, where the ground that raises a
+    sector is the terrain itself. Before them the same shade came back
+    untyped, because "ground" won the argmax of the full skyline either as a
+    slope or as nothing at all.
+    """
 
 
 _SHADE_TYPE_BY_LANDCOVER = {
@@ -207,11 +242,11 @@ def _shaded_by_cause(
 
     Shaded is the union. Trees and skyline together is :attr:`ShadeType.BOTH`,
     trees alone :attr:`ShadeType.VEGETATION`, and the skyline alone is typed by
-    the blocker class as before: a building, or untyped for bare ground. The
-    union of the separately interpolated skylines can sit a hair below the
-    interpolated full one, so a few boundary pixels the full cube calls shade
-    are sun here; that is the decided semantics (fase 14), the same in the
-    raster and the tiles.
+    :func:`_skyline_type`: a building, the terrain, or untyped. The union of
+    the separately interpolated skylines can sit a hair below the interpolated
+    full one, so a few boundary pixels the full cube would call shade are sun
+    here; that is the decided semantics (fase 14), the same in the raster and
+    the tiles.
     """
     assert scene.horizon_evergreen is not None
     elevation, azimuth = sun.elevation_deg, sun.azimuth_deg
@@ -234,11 +269,36 @@ def _shaded_by_cause(
     if trees:
         return ShadeResult(ShadeState.SHADE, ShadeType.BOTH if holds else ShadeType.VEGETATION)
     if holds:
-        skyline = _blocker_type(scene, x, y, sun)
-        # The trees do not hold it, so whatever won the full skyline's argmax,
-        # what holds it here is not a tree.
-        return ShadeResult(ShadeState.SHADE, ShadeType.BUILDING if skyline is not None else None)
+        return ShadeResult(ShadeState.SHADE, _skyline_type(scene, x, y, sun))
     return ShadeResult(ShadeState.SUN)
+
+
+_SKYLINE_TYPE_BY_LANDCOVER = {
+    Landcover.BUILDING: ShadeType.BUILDING,
+    Landcover.GROUND: ShadeType.TERRAIN,
+}
+
+
+def _skyline_type(scene: ShadeScene, x: float, y: float, sun: SunPosition) -> ShadeType | None:
+    """What raises the vegetation-free skyline at the sun's azimuth.
+
+    A scene by cause carries the blocker classes of the vegetation-free
+    horizon (``blocker_class.tif`` since ADR-034), so the answer is one lookup
+    at the contributing sector *of that horizon*: a building, the ground --
+    which on a surface with every crown felled is the relief -- or nothing.
+    "Nothing" is a skyline at 0 deg in that sector, which with the sun up only
+    happens on the interpolation's edge; it stays untyped, as does a scene
+    with no classes at all.
+    """
+    if scene.sector_classes is None or scene.horizon_noveg is None:
+        return None
+    grid = scene.horizon_noveg
+    row, col = grid.rowcol(x, y)
+    sector = _contributing_sector(grid, x, y, sun.azimuth_deg)
+    value = int(scene.sector_classes[sector, row, col])
+    if value == NO_BLOCKER:
+        return None
+    return _SKYLINE_TYPE_BY_LANDCOVER.get(Landcover(value))
 
 
 def holds_without_trees(scene: ShadeScene, x: float, y: float, sun: SunPosition) -> bool:
@@ -252,19 +312,21 @@ def holds_without_trees(scene: ShadeScene, x: float, y: float, sun: SunPosition)
     return sun.elevation_deg < scene.horizon_noveg.horizon_at(x, y, sun.azimuth_deg)
 
 
-def caveats_for(shade_types: Iterable[ShadeType | None]) -> list[str]:
+def caveats_for(shade_types: Iterable[ShadeType | None], *, by_cause: bool = False) -> list[str]:
     """Model caveats that bear on these verdicts, ready to hand to a caller.
 
-    Only :data:`OPAQUE_CANOPY_CAVEAT` today, and only when the vegetation is
-    the whole reason for the shade. Under :attr:`ShadeType.BOTH` the skyline
-    closes the sky anyway, so the caveat cannot change the verdict and saying
-    it would train readers to skip the field.
+    One caveat about the crowns, and only when the vegetation is the whole
+    reason for the shade. Under :attr:`ShadeType.BOTH` the skyline closes the
+    sky anyway, so the caveat cannot change the verdict and saying it would
+    train readers to skip the field. Which one depends on the scene:
+    :data:`LEAF_HABIT_CAVEAT` when it answers by cause (``by_cause``), the old
+    :data:`OPAQUE_CANOPY_CAVEAT` for the artifacts built before.
 
     Takes an iterable so a whole day's intervals ask the same question a single
     instant does.
     """
     if any(shade_type is ShadeType.VEGETATION for shade_type in shade_types):
-        return [OPAQUE_CANOPY_CAVEAT]
+        return [LEAF_HABIT_CAVEAT if by_cause else OPAQUE_CANOPY_CAVEAT]
     return []
 
 

@@ -23,6 +23,7 @@ from shade_api.schemas import (
     TimelineOut,
 )
 from shade_core.shade import (
+    LEAF_HABIT_CAVEAT,
     OPAQUE_CANOPY_CAVEAT,
     ShadeInterval,
     ShadeState,
@@ -112,7 +113,7 @@ def city_detail(city_id: str, registry: Registry, response: Response) -> CityDet
         **_city_out(runtime).model_dump(),
         artifacts=runtime.metadata,
         # Always, here: this describes the engine, not any one verdict.
-        caveats=[OPAQUE_CANOPY_CAVEAT],
+        caveats=[LEAF_HABIT_CAVEAT if runtime.reader.by_cause else OPAQUE_CANOPY_CAVEAT],
     )
 
 
@@ -192,7 +193,7 @@ def shade(
         shade_type=result.shade_type,
         leaves=with_leaves,
         sun=SunOut(azimuth_deg=sun.azimuth_deg, elevation_deg=sun.elevation_deg),
-        caveats=caveats_for([result.shade_type]),
+        caveats=caveats_for([result.shade_type], by_cause=runtime.reader.by_cause),
         attribution=runtime.metadata.attribution,
     )
 
@@ -241,7 +242,9 @@ def timeline(
             for interval in intervals
         ],
         shaded_until=shaded_until(intervals, now) if is_today else None,
-        caveats=caveats_for(interval.shade_type for interval in intervals),
+        caveats=caveats_for(
+            (interval.shade_type for interval in intervals), by_cause=runtime.reader.by_cause
+        ),
         attribution=runtime.metadata.attribution,
     )
 

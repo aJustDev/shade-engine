@@ -54,6 +54,7 @@ from shade_core.artifacts import (
     HORIZON_NOVEG_FILENAME,
     LANDCOVER_FILENAME,
     LEAF_HABIT_FILENAME,
+    horizon_anchor,
     load_coverage,
 )
 from shade_core.shade import NO_BLOCKER, Landcover, LeafHabit
@@ -348,8 +349,11 @@ def compose_causes(
     - both -> ``STATE_SHADE_BOTH``, which now means what its name says;
     - trees alone -> ``STATE_SHADE_VEGETATION``;
     - the skyline alone -> ``STATE_SHADE_BUILDING``, or ``STATE_SHADE_OTHER``
-      where the full cube's blocker at the contributing sector is bare ground
-      or nothing (``blocker``, while that cube exists).
+      where the blocker of the vegetation-free skyline at its contributing
+      sector is the ground (the relief) or nothing (``blocker``). The raster
+      has no state of its own for the relief: core types it
+      :attr:`~shade_core.shade.ShadeType.TERRAIN`, and here it stays with
+      "other", which no layer paints differently.
 
     The codes keep their meaning for every consumer that counts them: the
     route graph still reads VEGETATION and BOTH as "a crown over or behind
@@ -446,16 +450,23 @@ class InstantSources:
         directory = Path(artifact_dir)
         self._stack = ExitStack()
         try:
-            self._horizon = self._stack.enter_context(rasterio.open(directory / HORIZON_FILENAME))
+            # Either layout (shade_core.artifacts): the full horizon in the
+            # legacy one, the vegetation-free one in the layout by cause, which
+            # has no full horizon and whose blocker classes are of that cube.
+            anchor = horizon_anchor(directory)
+            self._horizon = self._stack.enter_context(rasterio.open(anchor))
+            self._full = anchor.name == HORIZON_FILENAME
             self._blocker = self._stack.enter_context(
                 rasterio.open(directory / BLOCKER_CLASS_FILENAME)
             )
             noveg_path = directory / HORIZON_NOVEG_FILENAME
-            self._noveg = (
-                self._stack.enter_context(rasterio.open(noveg_path))
-                if noveg_path.exists()
-                else None
-            )
+            self._noveg: rasterio.DatasetReader | None
+            if not self._full:
+                self._noveg = self._horizon
+            elif noveg_path.exists():
+                self._noveg = self._stack.enter_context(rasterio.open(noveg_path))
+            else:
+                self._noveg = None
             optional = {
                 name: self._stack.enter_context(rasterio.open(directory / name))
                 for name in (
@@ -530,10 +541,17 @@ class InstantSources:
     def fields(
         self, start: int, stop: int
     ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], npt.NDArray[np.uint8]]:
-        """(margin, margin_noveg, blocker) for rows ``start:stop``.
+        """(margin, margin_noveg, blocker) for rows ``start:stop``; legacy layout only.
 
-        Margin is horizon angle minus sun elevation: positive means shade.
+        Margin is horizon angle minus sun elevation: positive means shade. A
+        directory by cause has no full horizon to take it from; its fields are
+        :meth:`cause_fields`.
         """
+        if not self._full:
+            raise ValueError(
+                "fields() needs the full horizon of the legacy layout; "
+                "this directory is by cause, read cause_fields()"
+            )
         elevation = np.float32(self._elevation_deg)
         lower_q, upper_q = self._flanks(self._horizon, start, stop)
         margin = (self._interpolate(lower_q, upper_q) - elevation).astype(np.float32)
@@ -603,7 +621,9 @@ class InstantSources:
         Only for artifacts with skylines by cause (:attr:`by_cause`). Each
         skyline is interpolated and compared on its own, and the two leaf
         states differ only in what the deciduous trees contribute: their cast
-        shade and the crown overhead.
+        shade and the crown overhead. The blocker is taken at the contributing
+        sector of the vegetation-free skyline, whose classes these are (the
+        same lookup as core's ``_skyline_type``).
         """
         assert self._noveg is not None and self._evergreen is not None
         holds = self._below(self._noveg, start, stop)
@@ -625,7 +645,7 @@ class InstantSources:
         else:
             crown_deciduous = np.zeros_like(canopy)
         crown_evergreen = canopy & ~crown_deciduous
-        lower_q, upper_q = self._flanks(self._horizon, start, stop)
+        lower_q, upper_q = self._flanks(self._noveg, start, stop)
         blocker_lower, blocker_upper = self._flanks(self._blocker, start, stop)
         blocker = np.where(lower_q >= upper_q, blocker_lower, blocker_upper)
         leafless = evergreen | crown_evergreen
@@ -640,6 +660,11 @@ class InstantSources:
         if self.by_cause:
             leafy, leafless = self.cause_states(start, stop)
             return leafy if leaves else leafless
+        if not self._full:
+            raise ValueError(
+                "a directory with neither the full horizon nor the skylines by cause "
+                "is a mixed artifact version"
+            )
         lower_q, upper_q = self._flanks(self._horizon, start, stop)
         # The comparison promotes to float64 via a *strong* np.float64 scalar:
         # core compares against float(interpolated), and a weak python float

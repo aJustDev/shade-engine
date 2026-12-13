@@ -169,15 +169,16 @@ def test_missing_canopy_raises(built_city: Path, tmp_path: Path) -> None:
         SceneReader(stripped)
 
 
-def test_serves_artifacts_without_the_second_horizon(built_city: Path, tmp_path: Path) -> None:
+def test_serves_artifacts_without_the_second_horizon(legacy_city: Path, tmp_path: Path) -> None:
     """Optional on purpose: the API deploys either side of a rebuild.
 
     Without the cube every verdict is what it was before, minus the BOTH
     refinement -- so the reader opens, answers, and never claims a
-    counterfactual it cannot support.
+    counterfactual it cannot support. Only in the legacy layout: in the one
+    by cause the vegetation-free cube is the anchor.
     """
     older = tmp_path / "v1"
-    shutil.copytree(built_city, older)
+    shutil.copytree(legacy_city, older)
     (older / HORIZON_NOVEG_FILENAME).unlink()
 
     with SceneReader(older) as reader:
