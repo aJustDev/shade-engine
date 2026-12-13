@@ -325,19 +325,27 @@ class CityState(BaseModel):
 def config_digest(cities_dir: Path, city: str) -> str:
     """Fingerprint of everything that decides what a build produces.
 
-    The YAML and, when it declares one, the computation area polygon: between
-    them they fix the bbox, the resolution, the sweep and which pixels get
-    computed at all. A missing area file is not an error here -- ``build``
-    reports that properly, and this only has to notice change.
+    The YAML and, when it declares them, the computation area polygon and the
+    species -> habit table: between them they fix the bbox, the resolution,
+    the sweep, which pixels get computed at all and which crowns are
+    deciduous. A missing file is not an error here -- ``build`` reports that
+    properly, and this only has to notice change. The tree inventory itself
+    is not hashed here (tens of MB, read on every status poll); the build
+    records its checksum in ``metadata.json``.
     """
     digest = hashlib.sha256()
     path = cities_dir / f"{city}.yaml"
     digest.update(path.read_bytes())
     config = load_city(path)
-    if config.area is not None:
-        area = Path(config.area)
-        if area.exists():
-            digest.update(area.read_bytes())
+    extra = [config.area]
+    if config.leaf_habit is not None:
+        extra.append(config.leaf_habit.table)
+    for name in extra:
+        if name is None:
+            continue
+        file = Path(name)
+        if file.exists():
+            digest.update(file.read_bytes())
     return digest.hexdigest()
 
 

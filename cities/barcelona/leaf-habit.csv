@@ -1,0 +1,551 @@
+especie_id,nom_cientific,habit,reason
+6,Osmanthus heterophyllus,evergreen,description
+11,Ostrya carpinifolia,deciduous,description
+12,Parietaria judaica,evergreen,description
+19,Parkinsonia aculeata,deciduous,description
+27,Paulownia tomentosa,deciduous,description
+31,Persea americana,evergreen,description
+37,Phillyrea angustifolia,evergreen,description
+47,Phoenix canariensis,evergreen,description
+48,Phoenix dactylifera,evergreen,description
+49,Phoenix reclinata,evergreen,description
+57,Photinia glabra,evergreen,genus
+58,Photinia serrulata,evergreen,description
+60,Photinia x fraseri,evergreen,description
+66,Phytolacca dioica,deciduous,description
+67,Picea abies,evergreen,description
+86,Picea smithiana,evergreen,genus
+90,Pieris japonica,evergreen,manual: evergreen shrub
+93,Pinus brutia,evergreen,description
+94,Pinus canariensis,evergreen,description
+99,Pinus halepensis,evergreen,description
+100,Pinus lambertiana,evergreen,description
+104,Pinus nigra,evergreen,description
+107,Pinus pinaster,evergreen,description
+108,Pinus pinea,evergreen,description
+110,Pinus radiata,evergreen,description
+114,Pinus sylvestris,evergreen,description
+119,Pistacia lentiscus,evergreen,description
+122,Pittosporum tenuifolium,evergreen,description
+123,Pittosporum tobira,evergreen,description
+126,Platanus × acerifolia,deciduous,description
+136,Plumeria rubra,deciduous,description
+137,Podocarpus neriifolius,evergreen,description
+143,Populus alba,deciduous,description
+147,Populus alba 'Pyramidalis',deciduous,description
+148,Populus x canescens,deciduous,genus
+150,Populus deltoides,deciduous,description
+151,Populus nigra,deciduous,description
+152,Populus nigra 'Italica',deciduous,description
+153,Populus simonii,deciduous,description
+158,Populus tremula,deciduous,description
+161,Populus x canadensis,deciduous,description
+167,Prunus 'accolade',deciduous,description
+168,Prunus armeniaca,deciduous,description
+169,Prunus avium,deciduous,description
+170,Prunus cerasifera,deciduous,description
+171,Prunus cerasifera 'Pissardii',deciduous,description
+172,Prunus cerasifera 'Nigra',deciduous,description
+174,Prunus cerasus,deciduous,description
+175,Prunus domestica,deciduous,description
+176,Prunus amygdalus,deciduous,description
+180,Prunus laurocerasus,evergreen,description
+186,Prunus padus,deciduous,description
+187,Prunus persica,deciduous,description
+191,Prunus serrulata,deciduous,description
+194,Prunus serrulata 'Kanzan',deciduous,description
+199,Prunus spinosa,deciduous,description
+213,Punica granatum,deciduous,description
+221,Pyrus calleryana,deciduous,species
+223,Pyrus calleryana 'Chanticleer',deciduous,description
+224,Pyrus communis,deciduous,description
+228,Quercus cerrioides,deciduous,description
+231,Quercus cerris,deciduous,description
+234,Quercus faginea,deciduous,description
+238,Quercus ilex,evergreen,description
+247,Quercus petraea,deciduous,manual: sessile oak; the genus is mixed
+250,Quercus pyrenaica,deciduous,description
+251,Quercus robur,deciduous,description
+252,Quercus rotundifolia,evergreen,description
+254,Quercus rubra,deciduous,description
+257,Quercus suber,evergreen,description
+266,Rhamnus alaternus,evergreen,description
+271,Rhododendron ponticum,evergreen,description
+273,Rhus typhina,deciduous,description
+284,Robinia hispida,deciduous,description
+285,Robinia pseudoacacia,deciduous,description
+286,Robinia pseudoacacia 'Bessoniana',deciduous,description
+287,Robinia × margaretta 'Pink Cascade',deciduous,description
+289,Robinia pseudoacacia 'Pyramidalis',deciduous,description
+374,Salix alba,deciduous,description
+377,Salix babylonica,deciduous,description
+379,Salix caprea,deciduous,description
+381,Salix eleagnos,deciduous,description
+392,Salix x sepulcralis,deciduous,description
+415,Schinus molle,evergreen,description
+416,Schinus terebinthifolia,evergreen,description
+424,Sequoia sempervirens,evergreen,description
+425,Sequoiadendron giganteum,evergreen,description
+452,Cormus domestica,deciduous,description
+483,Strelitzia nicolai,evergreen,description
+485,Syagrus romanzoffiana,evergreen,description
+494,Handroanthus heptaphyllus,deciduous,description
+496,Tamarix africana,deciduous,description
+497,Tamarix chinensis,deciduous,description
+498,Tamarix gallica,deciduous,description
+505,Taxodium distichum,deciduous,description
+508,Taxus baccata,evergreen,conifer
+509,Taxus baccata 'Fastigiata',evergreen,conifer
+517,Tetraclinis articulata,evergreen,description
+524,Thuja occidentalis,evergreen,description
+528,Platycladus orientalis,evergreen,description
+533,Thuja plicata,evergreen,description
+545,Tilia americana,deciduous,description
+547,Tilia cordata,deciduous,description
+554,Tilia platyphyllos,deciduous,description
+557,Tilia tomentosa,deciduous,description
+559,Tilia x euchlora,deciduous,description
+560,Tilia x europaea,deciduous,description
+563,Tipuana tipu,deciduous,description
+566,Trachycarpus fortunei,evergreen,description
+575,Ulmus americana,deciduous,description
+578,Ulmus glabra,deciduous,description
+582,Ulmus minor,deciduous,description
+583,Ulmus parvifolia,deciduous,description
+586,Ulmus pumila,deciduous,description
+587,Ulmus pumila 'Latifolia',deciduous,description
+589,Ulmus minor 'Umbraculifera',deciduous,description
+590,Ulmus RESISTA® 'Sapporo Autumn Gold',deciduous,description
+605,Viburnum odoratissimum,evergreen,description
+612,Viburnum tinus,evergreen,description
+620,Washingtonia filifera,evergreen,description
+621,Washingtonia filifera var. robusta,evergreen,description
+634,Yucca aloifolia,evergreen,description
+636,Yucca gigantea,evergreen,genus
+637,Yucca gloriosa,evergreen,description
+641,Zelkova serrata GREEN VASE® 'Flekova',deciduous,description
+649,Ziziphus jujuba,deciduous,description
+652,Ligustrum japonicum,evergreen,description
+657,Ligustrum lucidum,evergreen,description
+658,Ligustrum ovalifolium,evergreen,description
+668,Liquidambar styraciflua,deciduous,description
+670,Liriodendron tulipifera,deciduous,description
+677,Livistona australis,evergreen,description
+678,Livistona chinensis,evergreen,description
+693,Maclura pomifera,deciduous,description
+694,Magnolia grandiflora,evergreen,description
+698,Magnolia liliiflora,deciduous,description
+702,Magnolia stellata,deciduous,manual: deciduous magnolia; its text says the leaves fall
+727,Malus sylvestris,deciduous,description
+728,Malus x purpurea,deciduous,description
+739,Melia azedarach,deciduous,description
+741,Mespilus germanica,deciduous,description
+749,Morus alba,deciduous,description
+750,Morus alba 'Fruitless',deciduous,description
+756,Morus nigra,deciduous,description
+765,Myoporum tenuifolium,evergreen,"manual: evergreen shrub, like Myoporum laetum"
+768,Myrtus communis,evergreen,description
+776,Nerium oleander,evergreen,description
+785,Olea europaea,evergreen,description
+797,Abies alba,evergreen,description
+803,Abies x masjoannis,evergreen,description
+805,Abies pinsapo,evergreen,genus
+811,Acacia baileyana,evergreen,description
+814,Acacia dealbata,evergreen,description
+818,Acacia retinodes,evergreen,description
+822,Acer buergerianum,deciduous,description
+823,Acer campestre,deciduous,description
+839,Acer monspessulanum,deciduous,description
+840,Acer negundo,deciduous,description
+855,Acer platanoides,deciduous,description
+864,Acer pseudoplatanus,deciduous,description
+865,Acer pseudoplatanus 'Atropurpureum',deciduous,description
+870,Acer saccharinum,deciduous,description
+884,Aesculus hippocastanum,deciduous,description
+899,Ailanthus altissima,deciduous,description
+903,Albizia julibrissin,deciduous,description
+909,Alnus cordata,deciduous,description
+910,Alnus glutinosa,deciduous,description
+940,Betula pendula,deciduous,description
+962,Brachychiton acerifolius,deciduous,description
+964,Brachychiton populneus,evergreen,description
+967,Brahea armata,evergreen,description
+970,Broussonetia papyrifera,deciduous,description
+977,Butia odorata,evergreen,description
+980,Buxus sempervirens,evergreen,description
+991,Araucaria heterophylla,evergreen,description
+997,Arbutus unedo,evergreen,description
+1050,Callistemon glaucus,evergreen,genus
+1052,Calocedrus decurrens,evergreen,conifer
+1053,Camellia japonica,evergreen,description
+1068,Carpinus betulus,deciduous,description
+1074,Carya illinoinensis,deciduous,description
+1081,Castanea sativa,deciduous,description
+1082,Casuarina cunninghamiana,evergreen,description
+1085,Catalpa bignonioides,deciduous,description
+1092,Cedrus atlantica,evergreen,description
+1094,Cedrus atlantica 'Glauca',evergreen,species
+1097,Cedrus deodara,evergreen,description
+1102,Cedrus libani,evergreen,genus
+1104,Celtis australis,deciduous,description
+1106,Celtis occidentalis,deciduous,description
+1109,Cephalotaxus harringtonia,evergreen,description
+1111,Ceratonia siliqua,evergreen,description
+1114,Cercis siliquastrum,deciduous,description
+1115,Cercis siliquastrum 'Alba',deciduous,description
+1122,Chamaecyparis lawsoniana,evergreen,description
+1155,Chamaerops humilis,evergreen,description
+1163,Ceiba speciosa,deciduous,description
+1175,Citrus × aurantium,evergreen,description
+1178,Citrus x limon,evergreen,description
+1180,Citrus × deliciosa,evergreen,description
+1187,Cocculus laurifolius,evergreen,description
+1193,Cordyline australis,evergreen,description
+1210,Corylus avellana,deciduous,description
+1214,Corylus colurna,deciduous,description
+1219,Cotinus coggygria,deciduous,description
+1232,Cotoneaster lacteus,evergreen,manual: evergreen cotoneaster
+1247,Crataegus monogyna,deciduous,description
+1263,X hesperotropsis leylandii,evergreen,description
+1267,Hesperocyparis glabra,evergreen,genus
+1269,Hesperocyparis glabra 'Glauca',evergreen,genus
+1276,Hesperocyparis macrocarpa,evergreen,description
+1280,Cupressus sempervirens,evergreen,description
+1281,Cupressus sempervirens f. horizontalis,evergreen,description
+1288,Cycas revoluta,evergreen,description
+1289,Cydonia oblonga,deciduous,description
+1323,Diospyros kaki,deciduous,description
+1331,Dracaena draco,evergreen,description
+1341,Elaeagnus angustifolia,deciduous,description
+1355,Erica arborea,evergreen,description
+1359,Eriobotrya japonica,evergreen,description
+1363,Erythrina crista-galli,deciduous,description
+1369,Eucalyptus camaldulensis,evergreen,description
+1370,Eucalyptus globulus,evergreen,description
+1378,Euonymus japonicus,evergreen,description
+1416,Feijoa sellowiana,evergreen,description
+1422,Ficus benghalensis,evergreen,description
+1423,Ficus benjamina,evergreen,description
+1424,Ficus carica,deciduous,description
+1425,Ficus elastica,evergreen,description
+1439,Firmiana simplex,deciduous,description
+1447,Fraxinus americana,deciduous,description
+1448,Fraxinus angustifolia,deciduous,description
+1451,Fraxinus excelsior,deciduous,description
+1455,Fraxinus ornus,deciduous,description
+1464,Spartium junceum,deciduous,description
+1466,Ginkgo biloba,deciduous,description
+1470,Gleditsia triacanthos,deciduous,description
+1471,Gleditsia triacanthos f. inermis,deciduous,description
+1476,Grevillea robusta,evergreen,description
+1501,Hibiscus rosa-sinensis,evergreen,description
+1503,Hibiscus syriacus,deciduous,description
+1517,Ilex aquifolium,evergreen,description
+1532,Jacaranda mimosifolia,deciduous,description
+1547,Juglans regia,deciduous,description
+1556,Juniperus communis,evergreen,conifer
+1583,Koelreuteria paniculata,deciduous,description
+1589,Lagerstroemia indica,deciduous,description
+1593,Lagunaria patersonia,evergreen,description
+1601,Laurus nobilis,evergreen,description
+1612,Leucaena leucocephala,deciduous,description
+1615,Ulmus 'Dodoens',deciduous,description
+1616,Acacia saligna,evergreen,description
+1617,Ficus microcarpa,evergreen,description
+1620,Pinus roxburghii,evergreen,description
+1621,Fraxinus berlandieriana,deciduous,description
+1622,Bauhinia forficata subsp. pruinosa,deciduous,description
+1623,Nolina beldingii,evergreen,"manual: rosette tree, like Yucca"
+1640,Photinia davidiana,evergreen,description
+1644,Pittosporum undulatum,evergreen,description
+1648,Quercus polymorpha,deciduous,description
+1649,Quercus pubescens,deciduous,description
+1651,Pittosporum tobira 'Variegatum',evergreen,species
+1655,Stranvaesia nussia,evergreen,description
+1656,Schinus lentiscifolia,evergreen,description
+1657,Citrus trifoliata,deciduous,description
+1662,Sabal minor,evergreen,description
+1663,Yucca faxoniana,evergreen,genus
+2011,Vachellia caven,deciduous,description
+2014,Acacia decurrens,evergreen,description
+2017,Acacia longifolia,evergreen,description
+2018,Acacia sophorae,evergreen,description
+2019,Acacia melanoxylon,evergreen,description
+2020,Acacia paradoxa,evergreen,description
+2022,Acacia verticillata,evergreen,description
+2045,Agonis flexuosa,evergreen,description
+2047,Albizia julibrissin 'OMBRELLA'®,deciduous,description
+2072,Annona cherimola,evergreen,description
+2077,Araucaria bidwillii,evergreen,description
+2078,Araucaria cunninghamii,evergreen,description
+2080,Archontophoenix cunninghamiana,evergreen,description
+2102,Bauhinia forficata,deciduous,description
+2103,Bauhinia variegata,deciduous,description
+2105,Beaucarnea recurvata,evergreen,description
+2121,Bougainvillea glabra,evergreen,description
+2124,Brachychiton bidwillii,deciduous,description
+2125,Brachychiton discolor,deciduous,description
+2126,Brachychiton populneus subsp. trilobus,evergreen,description
+2128,Brahea edulis,evergreen,description
+2134,Buddleja davidii,deciduous,description
+2139,Butia yatay,evergreen,description
+2140,Butyagrus nabonnandii,evergreen,description
+2148,Melaleuca citrina,evergreen,description
+2151,Callistemon viminalis,evergreen,description
+2152,Calocedrus decurrens 'Aureovariegata',evergreen,conifer
+2164,Caryota urens,evergreen,manual: palm
+2165,Casimiroa edulis,evergreen,description
+2170,Cedrus atlantica 'Pendula',evergreen,description
+2171,Cedrus deodara 'Pendula',evergreen,description
+2172,Celtis sinensis,deciduous,description
+2180,Cercis siliquastrum 'Rosea',deciduous,description
+2192,Chamaedorea elegans,evergreen,description
+2196,Ceiba chodatii,deciduous,description
+2197,Cinnamomum camphora,evergreen,description
+2207,Citrus × aurantiifolia,evergreen,description
+2209,Citrus reticulata,evergreen,description
+2211,Volkameria glabra,deciduous,description
+2230,Corynocarpus laevigatus,evergreen,description
+2240,Crataegus x lavalleei 'Carrierei',deciduous,description
+2242,Crataegus laevigata,deciduous,description
+2245,Cupressus cashmeriana,evergreen,description
+2246,Hesperocyparis macrocarpa 'Compacta',evergreen,description
+2248,Cupressus sempervirens 'stricta',evergreen,description
+2250,Cycas circinalis,evergreen,description
+2256,Dasylirion acrotrichum,evergreen,description
+2257,Dasylirion glaucophyllum,evergreen,description
+2262,Diospyros virginiana,deciduous,description
+2271,Dovyalis caffra,evergreen,description
+2282,Elaeagnus pungens,evergreen,description
+2283,Elaeodendron croceum,evergreen,description
+2290,Erythrina caffra,deciduous,description
+2291,Erythrina falcata,deciduous,description
+2292,Erythrina lysistemon,deciduous,description
+2297,Eucalyptus gomphocephala,evergreen,description
+2299,Eucalyptus polyanthemos,evergreen,description
+2300,Eucalyptus robusta,evergreen,description
+2302,Eucalyptus tereticornis subsp. mediana,evergreen,description
+2303,Eucalyptus viminalis,evergreen,description
+2327,Ficus maclellandii 'Alii',evergreen,description
+2328,Ficus binnendykii 'Alii',evergreen,description
+2329,Ficus drupacea,evergreen,description
+2330,Ficus elastica 'Decora Rubra',evergreen,description
+2331,Ficus macrophylla,evergreen,description
+2332,Ficus rubiginosa,evergreen,description
+2333,Ficus rubiginosa f. glabrescens,evergreen,description
+2336,Fraxinus angustifolia 'Raywood',deciduous,description
+2338,Fraxinus pennsylvanica,deciduous,description
+2362,Gymnosporia buxifolia,evergreen,description
+2386,Howea forsteriana,evergreen,description
+2409,Jasminum subhumile,evergreen,description
+2410,Jubaea chilensis,evergreen,description
+2411,Juglans nigra,deciduous,description
+2417,Juniperus x pfitzeriana,evergreen,conifer
+2423,Juniperus oxycedrus,evergreen,conifer
+2424,Juniperus virginiana,evergreen,conifer
+2436,Laurus azorica,evergreen,description
+2437,Laurus nobilis 'Crispa',evergreen,description
+2445,Ligustrum japonicum 'Texanum',evergreen,description
+2446,Ligustrum japonicum 'Variegatum',evergreen,description
+2447,Ligustrum lucidum 'Aureovariegatum',evergreen,description
+2450,Lithraea molleoides,evergreen,description
+2471,Magnolia grandiflora 'Gallisoniensis',evergreen,description
+2476,Malus x moerlandsii 'Liset',deciduous,description
+2477,Malus domestica,deciduous,genus
+2479,Malus x zumi 'Golden Hornet',deciduous,description
+2483,Melaleuca armillaris,evergreen,description
+2485,Melaleuca lanceolata,evergreen,description
+2498,Morus alba 'Multicaulis',deciduous,description
+2499,Morus alba 'Pendula',deciduous,description
+2500,Morus kagayamae,deciduous,description
+2537,Paliurus spina-christi,deciduous,description
+2541,Parthenium tomentosum var. stramonium,evergreen,manual: evergreen shrub
+2553,Peltophorum dubium,deciduous,description
+2561,Phillyrea latifolia,evergreen,description
+2569,Phoenix roebelenii,evergreen,description
+2581,Picconia excelsa,evergreen,description
+2583,Picea × albertiana 'Conica',evergreen,description
+2585,Pinus nigra subsp. nigra,evergreen,description
+2586,Pinus nigra subsp. salzmannii,evergreen,description
+2587,Pistacia atlantica,deciduous,description
+2588,Pistacia atlantica subsp. mutica,deciduous,description
+2589,Pistacia terebinthus,deciduous,description
+2590,Pistacia vera,deciduous,description
+2592,Pittosporum × pourtetianum,evergreen,description
+2605,Podocarpus macrophyllus,evergreen,description
+2610,Populus alba 'Nivea',deciduous,description
+2611,Populus nigra 'Sempervirens',deciduous,description
+2613,Prosopis alba,deciduous,description
+2616,Prunus mahaleb,deciduous,description
+2621,Pterocarya × rehderiana,deciduous,description
+2622,Punica granatum 'Legrelleae',deciduous,description
+2623,Punica granatum 'Nana',deciduous,description
+2629,Quercus robur 'Fastigiata',deciduous,description
+2638,Rhapis excelsa,evergreen,description
+2641,Robinia × ambigua,deciduous,description
+2643,Robinia pseudoacacia 'Microphylla',deciduous,description
+2644,Robinia pseudoacacia 'Umbraculifera',deciduous,description
+2660,Ruprechtia apetala,evergreen,description
+2665,Sabal mauritiiformis,evergreen,description
+2666,Sabal mexicana,evergreen,description
+2669,Salix atrocinerea,deciduous,description
+2671,Salix babylonica 'Tortuosa',deciduous,description
+2687,Sambucus nigra 'Aureomarginata',deciduous,description
+2690,Sapindus mukorossi,deciduous,manual: deciduous soapnut tree
+2692,Heptapleurum actinophyllum,evergreen,description
+2697,Schinus longifolia,evergreen,description
+2698,Schinus areira,evergreen,description
+2701,Schinus terebinthifolia var. rhoifolia,evergreen,species
+2708,Senna spectabilis,evergreen,description
+2717,Sophora davidii,deciduous,description
+2729,Styphnolobium japonicum 'Columnare',deciduous,description
+2730,Styphnolobium japonicum 'Dot',deciduous,description
+2734,Tamarix canariensis,deciduous,description
+2736,Tamarix ramosissima,deciduous,description
+2738,Tecomaria capensis,evergreen,description
+2739,Tecoma stans,evergreen,description
+2752,Toxicodendron succedaneum,deciduous,description
+2756,Trithrinax campestris,evergreen,description
+2757,Trithrinax schizophylla,evergreen,description
+2763,Ulmus glabra 'pendula',deciduous,description
+2764,Ulmus minor 'Umbraculifera',deciduous,description
+2766,Ulmus pumila 'Pinnatoramosa',deciduous,description
+2775,Viburnum opulus,deciduous,description
+2780,Vitex agnus-castus,deciduous,description
+2786,Yucca aloifolia 'Marginata',evergreen,description
+2789,Yucca gloriosa var. tristis,evergreen,description
+2832,Indeterminat Arbre,,unresolved
+4815,Rosa 'Jacarque',deciduous,manual: garden rose
+5068,Dypsis decaryi,evergreen,description
+5071,Psidium guajava,evergreen,description
+5074,Manilkara zapota,evergreen,description
+5079,Ficus cyathistipula,evergreen,description
+5082,Cascabela thevetia,evergreen,description
+5095,Archontophoenix alexandrae,evergreen,description
+5103,Dioon edule,evergreen,description
+4943579,Sambucus nigra,deciduous,description
+4943585,Phymosia umbellata,evergreen,description
+4944028,Aesculus x carnea,deciduous,description
+4944032,Crataegus × sinaica,deciduous,description
+4944524,Acacia kempeana,evergreen,description
+4944884,Platanus orientalis,deciduous,description
+4969269,Cupressus pendula,evergreen,description
+5000715,X chitalpa tashkentensis 'minsum' SUMMER BELLS®,deciduous,description
+5019857,Pittosporum coriaceum,evergreen,description
+5029169,Lophostemon confertus,evergreen,description
+5029185,Photinia serratifolia,evergreen,description
+5050332,Tamarix ramosissima,deciduous,description
+5073698,Radermachera sinica,evergreen,description
+5073868,Styphnolobium japonicum,deciduous,description
+5163051,Bauhinia purpurea,deciduous,description
+5195756,Prunus subhirtella 'Autumnalis',deciduous,description
+5222238,Platanus × acerifolia PLATANOR® 'Vallis Clausa',deciduous,description
+5245474,Ligustrum lucidum 'Excelsum Superbum',evergreen,description
+5247476,Ginkgo biloba 'Fastigiata',deciduous,description
+5247491,Malus PERPETU® 'Evereste',deciduous,description
+5248690,Ulmus RESISTA® 'New Horizon',deciduous,description
+5286524,Harpephyllum caffrum,evergreen,description
+5286526,Acer × freemanii AUTUMN BLAZE® 'Jeffersred',deciduous,description
+5286528,Catalpa bignonioides 'Nana',deciduous,description
+5286532,Gleditsia triacanthos 'sunburst',deciduous,description
+5286534,Koelreuteria paniculata 'Fastigiata',deciduous,description
+5286535,Photinia x fraseri 'red robin',evergreen,description
+5286537,Pterocarya fraxinifolia,deciduous,description
+5286542,Cercidiphyllum japonicum,deciduous,description
+5286543,Acer campestre 'Elsrijk',deciduous,description
+5286544,Acer campestre 'Pyramidale',deciduous,description
+5286545,Crataegus x media 'Paul's Scarlet',deciduous,description
+5286546,Fraxinus ornus OBELISK® 'Paus Johannes-Paulus II',deciduous,description
+5286554,Ficus rubiginosa f. glabrescens,evergreen,description
+5286555,Platanus orientalis 'cuneata',deciduous,description
+5286557,Albizia julibrissin 'Summer Chocolate',deciduous,description
+5286566,Oreopanax capitatus,evergreen,description
+5286567,Rhaphiolepis indica,evergreen,description
+5286569,Styphnolobium japonicum 'Pendulum',deciduous,description
+5286570,Casuarina equisetifolia,deciduous,description
+5286572,Washingtonia sp,evergreen,genus
+5286574,Gleditsia triacanthos 'skyline',deciduous,description
+5286577,Acer platanoides 'Columnare',deciduous,description
+5286578,Acer platanoides 'Crimson King',deciduous,description
+5286579,Prunus serrulata 'Royal Burgundy',deciduous,description
+5286580,Platanus × acerifolia 'Alphen's Globe',deciduous,description
+5286581,Eugenia uniflora,evergreen,description
+5286583,Brachychiton rupestris,deciduous,description
+5286585,Nerium oleander (blanc),evergreen,description
+5286587,Nerium oleander (vermell),evergreen,description
+5286588,Ginkgo biloba 'Fastigiata Blagon',deciduous,description
+5286591,Nannorrhops ritchieana,evergreen,description
+5286614,Ruprechtia laxiflora,evergreen,description
+5286615,Eucalyptus erythrocorys,evergreen,description
+5286632,Morus alba 'Fastigiata',deciduous,description
+5286633,Ficus salicifolia,evergreen,description
+5286635,Ekebergia capensis,evergreen,description
+5286637,Parrotia persica 'Vanessa',deciduous,"manual: deciduous, known for its autumn colour"
+5286638,Acer saccharinum 'Pyramidale',deciduous,description
+5286639,Enterolobium contortisiliquum,deciduous,description
+5286640,Senegalia caffra,deciduous,description
+5286712,Robinia pseudoacacia 'Frisia',deciduous,description
+5286716,Magnolia grandiflora 'Goliath',evergreen,description
+5286795,Araucaria columnaris,evergreen,genus
+5286880,Prunus laurocerasus 'Novita',evergreen,description
+5286881,Fraxinus ornus 'Mecsek',deciduous,description
+5286887,Parasenegalia visco,evergreen,description
+5286964,Alnus glutinosa 'Pyramidalis',deciduous,description
+5286985,Ulmus 'Columella',deciduous,description
+5286993,Metrosideros excelsa,evergreen,"manual: evergreen, like the rest of the Myrtaceae here"
+5286994,Liquidambar orientalis,deciduous,genus
+5287052,Senna surattensis,evergreen,genus
+5287053,Moringa oleifera,deciduous,"manual: semi-deciduous, counted as deciduous"
+5287054,Schotia afra,deciduous,"manual: semi-deciduous, counted as deciduous"
+5287055,Schotia brachypetala,deciduous,"manual: semi-deciduous, counted as deciduous"
+5287056,Xanthostemon chrysanthus,evergreen,"manual: evergreen, like the rest of the Myrtaceae here"
+5287129,Pistacia chinensis,deciduous,"manual: deciduous, unlike Pistacia lentiscus"
+5287150,Bismarckia nobilis,evergreen,manual: palm
+5287151,Copernicia alba,evergreen,manual: palm
+5287152,Livistona decora,evergreen,genus
+5287154,Roystonea regia,evergreen,manual: palm
+5287158,Yucca gigantea 'Variegata',evergreen,genus
+5287161,Banksia integrifolia,evergreen,"manual: evergreen, like the rest of the Proteaceae here"
+5287178,Tamarix ramosissima 'Pink Cascade',deciduous,species
+5287201,Ginkgo biloba 'Tremonia',deciduous,species
+5287202,Liriodendron tulipifera 'Fastigiata',deciduous,species
+5287304,Ligustrum vulgare,evergreen,genus
+5287312,Cercis chinensis,deciduous,genus
+5287329,Magnolia kobus,deciduous,manual: deciduous magnolia
+5287330,Magnolia 'Heaven Scent',deciduous,manual: cultivar of the deciduous Magnolia liliiflora
+5287429,Tabebuia roseoalba,deciduous,"manual: bare before it flowers, like Handroanthus"
+5287455,Magnolia x soulangeana,deciduous,manual: deciduous magnolia
+5287456,Tabebuia rosea,deciduous,"manual: bare before it flowers, like Handroanthus"
+5287457,Toona sinensis,deciduous,"manual: deciduous, close to Melia and Cedrela"
+5287458,Handroanthus impetiginosus,deciduous,genus
+5287459,Prunus serrulata 'Amanogawa',deciduous,species
+5287523,Delonix regia,deciduous,manual: drops its leaves in the dry or cool season
+5287533,Ziziphus mauritania,deciduous,genus
+5287534,Vachellia seyal,deciduous,genus
+5287535,Senegalia senegal,deciduous,genus
+5287536,Vachellia nilotica,deciduous,genus
+5287541,Averrhoa carambola,evergreen,manual: tropical evergreen tree
+5287542,Mangifera indica,evergreen,manual: tropical evergreen tree
+5287546,Handroanthus chrysanthus,deciduous,genus
+5287575,Ginkgo biloba 'Autumn Gold',deciduous,species
+5287577,Zelkova serrata,deciduous,species
+5287586,Styphnolobium japonicum 'Pyramidalis',deciduous,species
+5287598,Acer negundo 'Flamingo',deciduous,species
+5287607,Sabal palmetto,evergreen,genus
+5287608,Parajubaea torallyi,evergreen,manual: palm
+5287621,Celtica gigantea,evergreen,manual: giant feather grass
+5287636,Pyrus calleryana 'Redspires',deciduous,species
+5287643,Malus x robusta 'Red Sentinel',deciduous,genus
+5287644,Malus x moerlandsii 'Mokum',deciduous,species
+5287646,Cercis canadensis,deciduous,genus
+5287647,Styphnolobium japonicum 'Regent',deciduous,species
+5287664,Malus 'Comtesse de Paris',deciduous,species
+5287674,Phyllanthus emblica,deciduous,manual: deciduous tree
+5287678,Butia capitata,evergreen,genus
+5287682,Araucaria araucana,evergreen,genus
+5287694,Cupressus sempervirens 'Garda',evergreen,species
+5287701,Eugenia uniflora 'Etna Fire',evergreen,species
+5287702,Albizia lebbeck,deciduous,genus
+5287703,Handroanthus ochraceus,deciduous,genus
+5287705,Adansonia grandidieri,deciduous,"manual: baobab, bare in the dry season"
+5287723,Ravenea rivularis,evergreen,manual: palm

@@ -604,3 +604,25 @@ def test_a_second_preview_does_not_overwrite_the_record_of_the_first(
     assert second.status("preview") is StepStatus.RUNNING
     assert second.record("preview").is_alive
     assert second.record("preview").pid == live.pid
+
+
+def test_the_species_table_is_part_of_the_config_digest(
+    cities_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing which species are deciduous changes what a build produces."""
+    monkeypatch.chdir(tmp_path)
+    table = tmp_path / "leaf-habit.csv"
+    table.write_text("especie_id,nom_cientific,habit,reason\n1,A b,deciduous,x\n")
+    config = dict(CONFIG)
+    config["leaf_habit"] = {
+        "inventory": ["trees/*.csv"],
+        "x_column": "x",
+        "y_column": "y",
+        "species_column": "especie",
+        "table": "leaf-habit.csv",
+        "calendar": {"leaf_on": "04-10", "leaf_off": "12-01"},
+    }
+    (cities_dir / "cube.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    before = config_digest(cities_dir, "cube")
+    table.write_text("especie_id,nom_cientific,habit,reason\n1,A b,evergreen,x\n")
+    assert config_digest(cities_dir, "cube") != before

@@ -56,3 +56,28 @@ def test_unknown_timezone_rejected() -> None:
     data["timezone"] = "Europe/Cordoba"
     with pytest.raises(ValidationError):
         CityConfig.model_validate(data)
+
+
+def test_the_leaf_calendar_is_inside_the_year_and_half_open() -> None:
+    from datetime import date
+
+    from shade_core.config import LeafCalendarConfig
+
+    calendar = LeafCalendarConfig(leaf_on="04-10", leaf_off="12-01")
+    assert not calendar.has_leaves(date(2026, 4, 9))
+    assert calendar.has_leaves(date(2026, 4, 10)), "leaf_on is included"
+    assert calendar.has_leaves(date(2026, 9, 21)), "21 Sep shares a rung with 21 Mar, not leaves"
+    assert not calendar.has_leaves(date(2026, 3, 21))
+    assert calendar.has_leaves(date(2026, 11, 30))
+    assert not calendar.has_leaves(date(2026, 12, 1)), "leaf_off is excluded"
+    assert not calendar.has_leaves(date(2024, 2, 29)), "any year, leap ones too"
+
+
+@pytest.mark.parametrize(
+    ("leaf_on", "leaf_off"), [("12-01", "04-10"), ("02-29", "12-01"), ("4-10", "12-01")]
+)
+def test_a_bad_leaf_calendar_is_refused(leaf_on: str, leaf_off: str) -> None:
+    from shade_core.config import LeafCalendarConfig
+
+    with pytest.raises(ValidationError):
+        LeafCalendarConfig(leaf_on=leaf_on, leaf_off=leaf_off)

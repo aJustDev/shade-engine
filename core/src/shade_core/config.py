@@ -18,11 +18,13 @@ boundary. See ``shade-docs: learning/crs.md`` for the rationale and the classic
 lat/lon vs lon/lat trap.
 """
 
+from datetime import date
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_core import PydanticUndefined
 
 Bbox = tuple[float, float, float, float]
@@ -38,6 +40,70 @@ class TreeInventoryConfig(BaseModel):
 
     wfs: str = Field(description="OGC WFS 2.0 endpoint URL")
     layers: list[str] = Field(min_length=1, description="Point layers to fetch, e.g. city:Trees")
+
+
+class LeafCalendarConfig(BaseModel):
+    """When the deciduous trees of a city have leaves: a binary calendar.
+
+    Leaves come out over a few weeks and fall over a few more, so a single
+    date each way is a simplification, declared as such: each date is meant
+    as the day the crowns are about half dressed or half bare. Dates are
+    ``MM-DD`` and the leafy season runs from ``leaf_on`` (included) to
+    ``leaf_off`` (excluded), inside one calendar year, as in the northern
+    hemisphere.
+
+    It is read at view time and never baked into an artifact: changing it
+    needs no re-render. See ``shade-docs: learning/habito-foliar-y-fenologia.md``.
+    """
+
+    leaf_on: str = Field(description="MM-DD from which deciduous crowns count as leafy")
+    leaf_off: str = Field(description="MM-DD from which they count as bare again")
+
+    @field_validator("leaf_on", "leaf_off")
+    @classmethod
+    def _month_day(cls, value: str) -> str:
+        try:
+            date.fromisoformat(f"2026-{value}")
+        except ValueError as exc:
+            raise ValueError(f"not a MM-DD date of a common year: {value!r}") from exc
+        return value
+
+    @model_validator(mode="after")
+    def _season_inside_the_year(self) -> LeafCalendarConfig:
+        if not self.leaf_on < self.leaf_off:
+            raise ValueError(
+                f"leaf_on ({self.leaf_on}) must come before leaf_off ({self.leaf_off})"
+            )
+        return self
+
+    def has_leaves(self, day: date) -> bool:
+        """Whether deciduous crowns count as leafy on ``day``, whatever its year."""
+        return self.leaf_on <= f"{day.month:02d}-{day.day:02d}" < self.leaf_off
+
+
+class LeafHabitConfig(BaseModel):
+    """Which vegetation is evergreen and which deciduous, and when it has leaves.
+
+    Optional like ``area``: a city without it is all evergreen, which is how
+    every city behaved before the engine knew about leaves. The inventory
+    labels the LiDAR's vegetation and never paints it ([[ADR-021]]); see
+    :mod:`shade_pipeline.leafhabit` for the rules.
+    """
+
+    inventory: list[str] = Field(
+        min_length=1, description="CSV files (globs allowed) with one tree per row"
+    )
+    x_column: str = Field(description="Column with the tree's x, in the city's CRS")
+    y_column: str = Field(description="Column with the tree's y, in the city's CRS")
+    species_column: str = Field(description="Column with the species id the table is keyed by")
+    table: str = Field(description="species -> habit CSV, versioned beside the city's yaml")
+    radius_m: float = Field(
+        default=8.0, gt=0, description="How far from a trunk a cell still takes its habit"
+    )
+    default: Literal["evergreen", "deciduous"] = Field(
+        default="evergreen", description="Habit of the vegetation no tree reaches"
+    )
+    calendar: LeafCalendarConfig
 
 
 class CityConfig(BaseModel):
@@ -134,6 +200,17 @@ class CityConfig(BaseModel):
         json_schema_extra={
             "cost": "one WFS call per build; it audits the mask and never paints it",
             "doc": "decisions/ADR-021-inventario-de-arbolado.md",
+        },
+    )
+    leaf_habit: LeafHabitConfig | None = Field(
+        default=None,
+        description="Tree inventory with species, to tell evergreen from deciduous crowns",
+        json_schema_extra={
+            "cost": (
+                "a second and third horizon cube per build (evergreen and deciduous tree "
+                "columns); it labels the LiDAR's vegetation and never paints it"
+            ),
+            "doc": "milestones/fase-14-sombra-de-arbol-y-hoja-caduca.md",
         },
     )
     sources: dict[str, str] = Field(
