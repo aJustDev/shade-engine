@@ -1952,6 +1952,20 @@ def build_tiles(
     (tiles_dir / MANIFEST_FILENAME).write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
+    # Only after the manifest: an archive of the shade that no instant of it
+    # names is dead weight, and `publish` would upload it all the same. A city
+    # rendered by causes over its schema-2 render left 172 of them behind in
+    # Barcelona, 13 GiB for the fibre to carry for nothing (fase 14, step 10).
+    named = {name for item, _, _ in rendered for _, name in item.urls}
+    orphans = [path for path in tiles_dir.glob("shade-*.pmtiles") if path.name not in named]
+    if orphans:
+        freed = sum(path.stat().st_size for path in orphans)
+        for path in orphans:
+            path.unlink()
+        echo(
+            f"removed {len(orphans)} shade archives no instant of this manifest names "
+            f"({format_bytes(freed)})"
+        )
     elapsed = time.monotonic() - build_start
     echo(
         f"tiles done in {format_duration(elapsed)} "

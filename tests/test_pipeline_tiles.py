@@ -1119,6 +1119,30 @@ def test_manifest_stays_chronological(built_city: Path, tmp_path: Path) -> None:
     assert ids == [f"{when:%Y%m%dT%H%M}" for when in sorted(instants)]
 
 
+def test_a_render_removes_the_shade_archives_its_manifest_does_not_name(
+    built_city: Path, tmp_path: Path
+) -> None:
+    """The schema-2 pair of an instant, left over from the last render, goes.
+
+    ``publish`` uploads the tiles directory whole; without this, a city
+    re-rendered by causes would carry its old render along with the new one.
+    """
+    target = tmp_path / "city"
+    shutil.copytree(built_city, target)
+    tiles = target / TILES_DIRNAME
+    tiles.mkdir()
+    leftovers = [tiles / f"shade-20260101T1200-{kind}.pmtiles" for kind in ("building", "trees")]
+    for path in leftovers:
+        path.write_bytes(b"old render")
+    (tiles / "relief.pmtiles").write_bytes(b"not a shade archive")
+
+    tiles_dir = build_tiles(CUBE_CITY, target, [WINTER_NOON], min_zoom=14, max_zoom=14)
+
+    assert not any(path.exists() for path in leftovers)
+    assert (tiles_dir / f"shade-{WINTER_NOON:%Y%m%dT%H%M}.pmtiles").exists()
+    assert (tiles_dir / "relief.pmtiles").exists()
+
+
 def test_failed_unit_leaves_no_manifest(built_city: Path, tmp_path: Path) -> None:
     """A unit that blows up ends the render before anything is announced.
 
