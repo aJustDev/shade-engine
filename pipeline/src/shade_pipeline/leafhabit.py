@@ -28,8 +28,13 @@ It takes two steps:
 
    1. the habit of the nearest inventoried tree within ``radius_m``;
    2. failing that, the majority habit of the cells of its patch (8-connected)
-      that rule 1 already labelled. A plane tree's crown can reach further than
-      the radius from its trunk, and a continuous row of crowns is one patch;
+      that rule 1 already labelled, **if those cover at least**
+      :data:`MIN_PATCH_COVERAGE` **of the patch**. A plane tree's crown can
+      reach further than the radius from its trunk, and a continuous row of
+      crowns is one patch; but a wood that touches a park is one patch too,
+      and a handful of park trees does not speak for it. In Barcelona,
+      Collserola is a single 50 Mpx patch with 0.7% of it near an inventoried
+      tree, and without the floor it came out 100% deciduous;
    3. failing that, the declared default. The default is evergreen, which is
       how the whole engine behaved before it knew about leaves, and the right
       guess for the wild woods that no inventory covers (Collserola is pines
@@ -75,6 +80,14 @@ TABLE_COLUMNS: Final = ("especie_id", "nom_cientific", "habit", "reason")
 DECIDUOUS_CONIFERS: Final = frozenset({"Taxodium", "Metasequoia", "Larix", "Glyptostrobus"})
 """Conifers that do shed their needles, the exception to "a conifer is evergreen"."""
 
+MIN_PATCH_COVERAGE: Final = 0.10
+"""Least share of a patch rule 1 must have labelled for its majority to spread.
+
+Measured on Barcelona (2026-12-14): the cells the patch rule would decide split
+into 50.4 Mpx in patches under 5% covered (Collserola and its spurs, 496
+patches) and 3.9 Mpx in patches covered 10-100% (parks and street rows). The
+floor sits in the empty gap between the two.
+"""
 CELL_BAND_ROWS: Final = 2048
 """Rows of cells queried at once. It bounds memory; the answer does not depend on it."""
 
@@ -348,6 +361,7 @@ def assign_habit(
     radius_m: float,
     default: int = HABIT_EVERGREEN,
     band_rows: int = CELL_BAND_ROWS,
+    min_patch_coverage: float = MIN_PATCH_COVERAGE,
 ) -> tuple[npt.NDArray[np.uint8], HabitCounts]:
     """The habit of every vegetation cell; :data:`HABIT_NONE` everywhere else.
 
@@ -400,11 +414,15 @@ def assign_habit(
     assert isinstance(labels, np.ndarray)
     evergreen_cells = np.bincount(labels[habit == HABIT_EVERGREEN], minlength=count + 1)
     deciduous_cells = np.bincount(labels[habit == HABIT_DECIDUOUS], minlength=count + 1)
+    patch_cells = np.bincount(labels.ravel(), minlength=count + 1)
     majority = np.where(
         deciduous_cells > evergreen_cells,
         HABIT_DECIDUOUS,
         np.where(evergreen_cells > 0, HABIT_EVERGREEN, HABIT_NONE),
     ).astype(np.uint8)
+    # A patch the inventory barely touches keeps its say for the default.
+    covered = evergreen_cells + deciduous_cells
+    majority[covered < min_patch_coverage * patch_cells] = HABIT_NONE
     majority[0] = HABIT_NONE  # label 0 is everything that is not vegetation
     pending = vegetation & (habit == HABIT_NONE)
     from_patch = majority[labels] * pending

@@ -182,6 +182,22 @@ def test_the_patch_majority_labels_a_crown_beyond_the_radius() -> None:
     assert counts.by_default == 0
 
 
+def test_a_wood_the_inventory_barely_touches_keeps_the_default() -> None:
+    """Collserola in miniature: a few park trees at the edge do not speak for the wood.
+
+    One patch of 100 x 100 m, two deciduous trees in a corner that label well
+    under 10% of it: the rest is the declared default, not their majority.
+    """
+    landcover = np.full((100, 100), VEG, dtype=np.uint8)
+    points = _points((*_centre(2, 2), HABIT_DECIDUOUS), (*_centre(2, 8), HABIT_DECIDUOUS))
+    habit, counts = assign_habit(landcover, TRANSFORM, points, radius_m=4.0)
+
+    assert habit[2, 2] == HABIT_DECIDUOUS, "near its tree, a cell is that tree's"
+    assert habit[90, 90] == HABIT_EVERGREEN, "the wood keeps the default"
+    assert counts.by_patch == 0
+    assert counts.by_nearest_tree + counts.by_default == 100 * 100
+
+
 def test_a_tie_goes_to_evergreen() -> None:
     landcover = np.full((20, 20), GROUND, dtype=np.uint8)
     landcover[10, 10] = VEG
