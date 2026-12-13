@@ -32,8 +32,9 @@ def shares(path: Path) -> tuple[str, int, float, float, float, float]:
     def share(code: int) -> float:
         return 100.0 * float((classes == code).sum()) / max(total, 1)
 
-    match = re.search(r"(\d{6})", path.name)
-    name = match.group(1) if match else path.stem
+    # ICGC names the sheet ``full1km431582``, CNIG ``431-4583``.
+    match = re.search(r"full1km(\d{6})|(\d{3}-\d{4})", path.name)
+    name = (match.group(1) or match.group(2)) if match else path.stem
     return name, total, share(6), share(1), share(5), share(2)
 
 
@@ -43,7 +44,13 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--show", type=int, default=25)
     args = parser.parse_args()
-    paths = sorted(args.directory.glob("*.la[sz]"))
+    # Case-insensitive like ``LocalDirectory``: CNIG serves ``.LAZ``.
+    paths = sorted(
+        [
+            *args.directory.glob("*.laz", case_sensitive=False),
+            *args.directory.glob("*.las", case_sensitive=False),
+        ]
+    )
     with ProcessPoolExecutor(args.workers) as executor:
         rows = sorted(executor.map(shares, paths), key=lambda row: row[2])
     print("sheet          points  building  unclass  high-veg  ground  (% of points)")
