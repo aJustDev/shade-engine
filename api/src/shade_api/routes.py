@@ -38,6 +38,31 @@ health_router = APIRouter()
 Lat = Annotated[float, Query(ge=-90, le=90, description="Latitude, WGS84 degrees")]
 Lon = Annotated[float, Query(ge=-180, le=180, description="Longitude, WGS84 degrees")]
 
+Leaves = Annotated[
+    bool | None,
+    Query(
+        description=(
+            "Whether deciduous trees have leaves. Omitted means the city's leaf "
+            "calendar for the date answered. A client showing a ladder rung's "
+            "geometry sends the leaves of the date the user picked: 21 September "
+            "uses 21 March's sun but its plane trees are in leaf"
+        )
+    ),
+]
+
+
+def resolve_leaves(runtime: CityRuntime, leaves: bool | None, day: date) -> bool:
+    """The leaf state to answer with: the caller's, or the city's calendar for ``day``.
+
+    A city that declares no leaf habit has no deciduous trees in its
+    artifacts, so the answer does not matter there and is True.
+    """
+    if leaves is not None:
+        return leaves
+    habit = runtime.config.leaf_habit
+    return True if habit is None else habit.calendar.has_leaves(day)
+
+
 _AT_DESCRIPTION = (
     "ISO 8601 instant. Without a UTC offset it is interpreted in the city's "
     "timezone; omitted means now. URL-encode a '+' offset as %2B (a literal "
@@ -148,13 +173,15 @@ def shade(
     lat: Lat,
     lon: Lon,
     at: Annotated[datetime | None, Query(description=_AT_DESCRIPTION)] = None,
+    leaves: Leaves = None,
 ) -> ShadeOut:
     """Is this point in the sun, in shade (and cast by what), or in the night?"""
     runtime, x, y = _locate(registry, city, lat, lon)
     when = resolve_at(at, runtime.tz)
     sun = sun_position(lat, lon, when)
+    with_leaves = resolve_leaves(runtime, leaves, when.date())
     scene, center_x, center_y = runtime.reader.scene_for(x, y)
-    result = is_shaded(scene, center_x, center_y, sun)
+    result = is_shaded(scene, center_x, center_y, sun, with_leaves)
     # A verdict for an explicit instant never changes; "now" is not cacheable.
     response.headers["Cache-Control"] = "public, max-age=86400" if at is not None else "no-store"
     return ShadeOut(
@@ -163,6 +190,7 @@ def shade(
         state=result.state,
         in_shade=result.state is ShadeState.SHADE,
         shade_type=result.shade_type,
+        leaves=with_leaves,
         sun=SunOut(azimuth_deg=sun.azimuth_deg, elevation_deg=sun.elevation_deg),
         caveats=caveats_for([result.shade_type]),
         attribution=runtime.metadata.attribution,
@@ -180,13 +208,17 @@ def timeline(
         date | None,
         Query(alias="date", description="Local calendar day; omitted means today"),
     ] = None,
+    leaves: Leaves = None,
 ) -> TimelineOut:
     """Daylight intervals of constant state, plus shaded_until when date is today."""
     runtime, x, y = _locate(registry, city, lat, lon)
     now = datetime.now(runtime.tz)
     resolved_day = day if day is not None else now.date()
+    with_leaves = resolve_leaves(runtime, leaves, resolved_day)
     scene, center_x, center_y = runtime.reader.scene_for(x, y)
-    intervals = shade_timeline(scene, center_x, center_y, lat, lon, resolved_day, runtime.tz)
+    intervals = shade_timeline(
+        scene, center_x, center_y, lat, lon, resolved_day, runtime.tz, leaves=with_leaves
+    )
     is_today = resolved_day == now.date()
     # Past and future days are deterministic; today carries shaded_until,
     # which moves with the clock.
@@ -197,6 +229,7 @@ def timeline(
         city=runtime.config.id,
         date=resolved_day,
         timezone=runtime.config.timezone,
+        leaves=with_leaves,
         intervals=[
             TimelineIntervalOut(
                 from_=interval.start.strftime("%H:%M"),

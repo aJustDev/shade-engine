@@ -26,7 +26,16 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from shade_api.registry import CityRuntime
-from shade_api.routes import _AT_DESCRIPTION, Lat, Lon, Registry, _locate, resolve_at
+from shade_api.routes import (
+    _AT_DESCRIPTION,
+    Lat,
+    Leaves,
+    Lon,
+    Registry,
+    _locate,
+    resolve_at,
+    resolve_leaves,
+)
 from shade_api.schemas import (
     ParkingNearbyOut,
     ParkingShadeOut,
@@ -87,15 +96,17 @@ def sample_polyline(
     return samples
 
 
-def _shaded_fraction(scenes: SampleScenes, sun: SunPosition) -> float:
+def _shaded_fraction(scenes: SampleScenes, sun: SunPosition, leaves: bool = True) -> float:
     shaded = sum(
-        1 for scene, x, y in scenes if is_shaded(scene, x, y, sun).state is ShadeState.SHADE
+        1 for scene, x, y in scenes if is_shaded(scene, x, y, sun, leaves).state is ShadeState.SHADE
     )
     return shaded / len(scenes)
 
 
 def _shaded_until(
-    scenes: SampleScenes, future_sun: Sequence[tuple[datetime, SunPosition]]
+    scenes: SampleScenes,
+    future_sun: Sequence[tuple[datetime, SunPosition]],
+    leaves: bool = True,
 ) -> datetime | None:
     """First future step where the zone stops being majority-shaded.
 
@@ -103,7 +114,7 @@ def _shaded_until(
     ends when daylight does), matching ``shade_timeline``'s closing rule.
     """
     for stamp, sun in future_sun:
-        if not sun.is_up or _shaded_fraction(scenes, sun) < SHADE_THRESHOLD:
+        if not sun.is_up or _shaded_fraction(scenes, sun, leaves) < SHADE_THRESHOLD:
             return stamp
     return None
 
@@ -113,6 +124,7 @@ def _zone_shade(
     samples: Sequence[tuple[float, float]],
     sun: SunPosition,
     future_sun: Callable[[], Sequence[tuple[datetime, SunPosition]]],
+    leaves: bool = True,
 ) -> ParkingShadeOut | None:
     """Aggregate verdict for one zone; None when it falls off the rasters.
 
@@ -129,13 +141,13 @@ def _zone_shade(
         return ParkingShadeOut(
             state=ShadeState.NIGHT, in_shade=False, shade_fraction=None, shaded_until=None
         )
-    fraction = _shaded_fraction(scenes, sun)
+    fraction = _shaded_fraction(scenes, sun, leaves)
     in_shade = fraction >= SHADE_THRESHOLD
     return ParkingShadeOut(
         state=ShadeState.SHADE if in_shade else ShadeState.SUN,
         in_shade=in_shade,
         shade_fraction=round(fraction, 3),
-        shaded_until=_shaded_until(scenes, future_sun()) if in_shade else None,
+        shaded_until=_shaded_until(scenes, future_sun(), leaves) if in_shade else None,
     )
 
 
@@ -149,10 +161,12 @@ def parking_nearby(
     lon: Lon,
     radius: Annotated[float, Query(gt=0, le=1000, description="Search radius, meters")] = 300.0,
     at: Annotated[datetime | None, Query(description=_AT_DESCRIPTION)] = None,
+    leaves: Leaves = None,
 ) -> ParkingNearbyOut:
     """Zones within ``radius`` meters, nearest first, with shade at ``at``."""
     runtime, _, _ = _locate(registry, city, lat, lon)
     when = resolve_at(at, runtime.tz)
+    with_leaves = resolve_leaves(runtime, leaves, when.date())
     # One sun position serves every zone: within a <=1 km radius the
     # difference is far below the horizon raster's angular resolution.
     sun = sun_position(lat, lon, when)
@@ -209,7 +223,7 @@ def parking_nearby(
                 last_verified=zone.last_verified,
                 distance_m=round(float(distance_m), 1),
                 geometry=geometry,
-                shade=_zone_shade(runtime, samples, sun, future_sun),
+                shade=_zone_shade(runtime, samples, sun, future_sun, with_leaves),
             )
         )
     # Explicit instants are stable but the layer can be re-imported, hence
@@ -219,6 +233,7 @@ def parking_nearby(
         city=runtime.config.id,
         at=when,
         radius_m=radius,
+        leaves=with_leaves,
         zones=zones,
         attribution=runtime.metadata.attribution,
     )

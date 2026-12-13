@@ -173,7 +173,9 @@ def is_shaded(
     """
     if not sun.is_up:
         return ShadeResult(ShadeState.NIGHT)
-    if scene.horizon_evergreen is not None:
+    # By cause only with both skylines, as the raster path decides it
+    # (``InstantSources.by_cause``): either alone is a mixed directory.
+    if scene.horizon_evergreen is not None and scene.horizon_noveg is not None:
         return _shaded_by_cause(scene, x, y, sun, leaves)
     row, col = scene.horizon.rowcol(x, y)
     if scene.canopy is not None and bool(scene.canopy[row, col]):

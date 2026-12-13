@@ -61,6 +61,13 @@ class ShadeOut(BaseModel):
             "would shade it anyway. Null in sun, at night or when unknown"
         )
     )
+    leaves: bool = Field(
+        default=True,
+        description=(
+            "Whether the answer assumed deciduous trees in leaf: the leaves "
+            "parameter, or the city's leaf calendar for the date"
+        ),
+    )
     sun: SunOut
     caveats: list[str] = Field(
         default_factory=list,
@@ -90,6 +97,13 @@ class TimelineOut(BaseModel):
     city: str
     date: date
     timezone: str
+    leaves: bool = Field(
+        default=True,
+        description=(
+            "Whether the answer assumed deciduous trees in leaf: the leaves "
+            "parameter, or the city's leaf calendar for the date"
+        ),
+    )
     intervals: list[TimelineIntervalOut]
     shaded_until: datetime | None = Field(
         description=(
@@ -160,6 +174,13 @@ class ParkingNearbyOut(BaseModel):
     city: str
     at: datetime = Field(description="The instant answered for, in the city's timezone")
     radius_m: float
+    leaves: bool = Field(
+        default=True,
+        description=(
+            "Whether the answer assumed deciduous trees in leaf: the leaves "
+            "parameter, or the city's leaf calendar for the date"
+        ),
+    )
     zones: list[ParkingZoneOut]
     attribution: list[str]
 

@@ -276,7 +276,7 @@ def test_tiled_quantized_equals_quantized_reference(cube_grid: HorizonGrid) -> N
     dsm, dtm = synthetic.cube_scene()
     params = HorizonParams(max_distance_m=80.0, tile_size=48)
     result = compute_horizon_tiled(dsm, dtm, synthetic.cube_landcover(), 1.0, params)
-    assert_array_equal(result.angles_q, quantize_angles(cube_grid.angles_deg))
+    assert_array_equal(result.angles_q, quantize_angles(cube_grid.angles_deg.astype(np.float32)))
 
 
 def _western_half(shape: tuple[int, ...]) -> np.ndarray:
@@ -432,7 +432,9 @@ def test_inner_window_equals_reference_crop(cube_grid: HorizonGrid) -> None:
     from shade_core.horizon import compute_horizon_reference
 
     reference = compute_horizon_reference(dsm, dtm, 1.0, max_distance_m=20.0)
-    assert_array_equal(result.angles_q, quantize_angles(reference.angles_deg[:, 20:100, 20:100]))
+    assert_array_equal(
+        result.angles_q, quantize_angles(reference.angles_deg[:, 20:100, 20:100].astype(np.float32))
+    )
 
 
 def test_tiled_scratch_dir_matches_in_memory(tmp_path: Path) -> None:

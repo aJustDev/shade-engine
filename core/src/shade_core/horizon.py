@@ -43,11 +43,19 @@ class HorizonGrid:
     of pixel (row, col) toward azimuth ``k * 360 / sectors``. ``origin`` is
     the (x_min, y_max) corner -- the top-left of the array -- in projected CRS
     meters; rows grow southward, columns eastward.
+
+    With ``scale`` set, ``angles_deg`` holds the artifact's uint8 quanta and
+    :meth:`profile_at` dequantizes the one profile it is asked for, with the
+    same float32 arithmetic a caller would have applied to the whole cube
+    (``q.astype(float32) * float32(scale)``). The verdicts are identical and
+    the cube takes a quarter of the memory: what lets the API hold the four
+    cubes of fase 14 in the same budget as one (``SceneReader``).
     """
 
-    angles_deg: npt.NDArray[np.float32]  # shape (sectors, rows, cols)
+    angles_deg: npt.NDArray[np.float32] | npt.NDArray[np.uint8]  # (sectors, rows, cols)
     resolution_m: float
     origin: tuple[float, float]
+    scale: float | None = None
 
     def __post_init__(self) -> None:
         if self.angles_deg.ndim != 3:
@@ -76,7 +84,13 @@ class HorizonGrid:
     def profile_at(self, x: float, y: float) -> npt.NDArray[np.float32]:
         """Full horizon profile (one angle per sector) at the nearest pixel."""
         row, col = self.rowcol(x, y)
-        return self.angles_deg[:, row, col]
+        profile = self.angles_deg[:, row, col]
+        if self.scale is not None:
+            dequantized: npt.NDArray[np.float32] = profile.astype(np.float32) * np.float32(
+                self.scale
+            )
+            return dequantized
+        return profile.astype(np.float32, copy=False)
 
     def horizon_at(self, x: float, y: float, azimuth_deg: float) -> float:
         """Horizon angle toward an azimuth, linearly interpolated in azimuth."""

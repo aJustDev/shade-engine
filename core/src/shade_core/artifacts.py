@@ -349,8 +349,11 @@ class SceneReader:
 
     The default block of 64 divides the 512-px internal COG tile, so an
     aligned block never straddles two tiles. Memory stays bounded by the
-    LRU: 64 sectors x 64 x 64 float32 (~1 MiB) plus classes and canopy is
-    ~1.3 MiB per block, ~84 MiB per city at the default ``max_blocks=64``.
+    LRU. The cubes stay as their uint8 quanta and are dequantized one profile
+    at a time (``HorizonGrid.scale``): with the four horizons of fase 14 a
+    block is 4 x 64 sectors x 64 x 64 bytes plus classes, habit and canopy,
+    ~1.3 MiB, ~84 MiB per city at the default ``max_blocks=64``. In float32
+    the same block would be ~4.3 MiB, against a container limit of 1 GB.
 
     :meth:`scene_for` returns the *pixel center* to query alongside the
     scene. The engine re-derives (row, col) from coordinates against the
@@ -377,10 +380,22 @@ class SceneReader:
         # it every verdict is what it was before, minus the BOTH refinement.
         noveg_path = directory / HORIZON_NOVEG_FILENAME
         self._noveg = rasterio.open(noveg_path) if noveg_path.exists() else None
+        # The skylines by cause of fase 14, optional for the same reason: the
+        # API serves directories from either side of the rebuild.
+        self._by_cause = {
+            name: rasterio.open(directory / name)
+            for name in (
+                HORIZON_EVERGREEN_FILENAME,
+                HORIZON_DECIDUOUS_FILENAME,
+                LEAF_HABIT_FILENAME,
+            )
+            if (directory / name).exists()
+        }
         georef = _georef_of(self._horizon, directory / HORIZON_FILENAME)
         companions = [
             (self._blocker, BLOCKER_CLASS_FILENAME),
             (self._canopy, CANOPY_FILENAME),
+            *((src, name) for name, src in self._by_cause.items()),
         ]
         if self._noveg is not None:
             companions.append((self._noveg, HORIZON_NOVEG_FILENAME))
@@ -393,7 +408,11 @@ class SceneReader:
         sectors = self.metadata.horizon.sectors
         if self._horizon.count != sectors or self._blocker.count != sectors:
             raise ValueError(f"{directory}: band counts do not match {sectors} sectors")
-        if self._noveg is not None and self._noveg.count != sectors:
+        cubes = [
+            self._noveg,
+            *(src for name, src in self._by_cause.items() if name != LEAF_HABIT_FILENAME),
+        ]
+        if any(cube is not None and cube.count != sectors for cube in cubes):
             raise ValueError(f"{directory}: band counts do not match {sectors} sectors")
         self._resolution_m, self._origin = georef
         self._rows = int(self._horizon.height)
@@ -499,21 +518,22 @@ class SceneReader:
             self._origin[0] + col0 * self._resolution_m,
             self._origin[1] - row0 * self._resolution_m,
         )
-        scale = np.float32(self._angle_max_deg / 255.0)
-        quantized = self._horizon.read(window=window)
-        angles = quantized.astype(np.float32) * scale
-        grid = HorizonGrid(
-            angles_deg=angles,
-            resolution_m=self._resolution_m,
-            origin=origin,
-        )
-        grid_noveg = None
-        if self._noveg is not None:
-            grid_noveg = HorizonGrid(
-                angles_deg=self._noveg.read(window=window).astype(np.float32) * scale,
+        scale = self._angle_max_deg / 255.0
+
+        def grid_of(src: rasterio.DatasetReader | None) -> HorizonGrid | None:
+            if src is None:
+                return None
+            return HorizonGrid(
+                angles_deg=src.read(window=window),
                 resolution_m=self._resolution_m,
                 origin=origin,
+                scale=scale,
             )
+
+        grid = grid_of(self._horizon)
+        assert grid is not None
+        grid_noveg = grid_of(self._noveg)
+        habit_src = self._by_cause.get(LEAF_HABIT_FILENAME)
         sector_classes = self._blocker.read(window=window).astype(np.uint8)
         # read()[0] instead of read(1): rasterio's single-band path reshapes in
         # place, which numpy 2.5 deprecates.
@@ -524,6 +544,9 @@ class SceneReader:
             sector_classes=sector_classes,
             horizon_noveg=grid_noveg,
             observer_height_m=self.metadata.horizon.observer_height_m,
+            horizon_evergreen=grid_of(self._by_cause.get(HORIZON_EVERGREEN_FILENAME)),
+            horizon_deciduous=grid_of(self._by_cause.get(HORIZON_DECIDUOUS_FILENAME)),
+            leaf_habit=None if habit_src is None else habit_src.read(window=window)[0],
         )
 
     def close(self) -> None:
@@ -532,6 +555,8 @@ class SceneReader:
         self._canopy.close()
         if self._noveg is not None:
             self._noveg.close()
+        for src in self._by_cause.values():
+            src.close()
 
     def __enter__(self) -> SceneReader:
         return self
