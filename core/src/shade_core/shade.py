@@ -114,6 +114,39 @@ caveat names them because none of them shows on the map:
 Same rule as the other caveat: only under :attr:`ShadeType.VEGETATION`.
 """
 
+CANOPY_TRANSMITTANCE: Final = 0.2
+"""Share of the direct sun a crown in leaf lets through, for walked distances.
+
+**What it is.** The transmittance of a canopy, tau, is the fraction of the
+direct beam that reaches the ground under it: light that slips through the
+gaps between leaves and branches, the dappled light of a tree-lined street.
+Its complement, 1 - tau, is the share a crown actually blocks. Field values
+for the direct beam run from about 0.1-0.2 under a dense crown (a plane tree
+in summer) to 0.3 and more under a sparse one (fase 13 audit; see
+``shade-docs: learning/transmitancia-de-copa.md``).
+
+**Why the engine needs it.** The skylines are built from the 1 m surface
+model, where any cell with a canopy return is a solid block: the crown is
+opaque, and the mask fills its small holes on top. A point verdict can live
+with that -- "in the shade of a tree" is a category, and the caveat says
+so. A walk cannot: a route that runs 5.5 km under crowns at noon came out at
+86% shade (fase 15, Vela -> Francesc Layret, 14 July 14:00), and the
+shade-seeking router chases exactly those metres. So the routes count a
+metre in tree shade as tau of a metre in the sun, in their cost and in the
+"effective sun" they report::
+
+    effective_sun = sun + tau * tree_shade
+
+Building and terrain shade stay at zero: a wall lets nothing through.
+
+**Why one global number.** The fractions per edge do not say which species
+cast them, and a per-city value in the YAML would mark every artifact stale,
+because the chain fingerprints the YAML bytes. 0.2 is the dense end of the
+range, which is the crown that matters on a street. A porosity per cell from
+the LiDAR (the share of pulses that reach the ground under the crown) is the
+real fix, and it is in the backlog.
+"""
+
 
 class ShadeState(StrEnum):
     SUN = "sun"

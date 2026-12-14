@@ -292,6 +292,144 @@ def test_pareto_front_collapses_indistinguishable_offers() -> None:
     assert [round(item[1].sun_length_m) for item in front] == [299, 214]
 
 
+def test_response_carries_the_effective_sun(routes_client: TestClient) -> None:
+    """Effective sun = sun + tau * tree shade; the cube has no canopy, so it is the sun."""
+    from shade_core.shade import CANOPY_TRANSMITTANCE
+
+    body = _route(routes_client).json()
+    assert body["prefer"] == "shade"
+    assert body["canopy_transmittance"] == CANOPY_TRANSMITTANCE
+    for leg in (body["shaded"], body["shortest"]):
+        expected = leg["sun_length_m"] + CANOPY_TRANSMITTANCE * leg["veg_shade_length_m"]
+        assert leg["effective_sun_length_m"] == pytest.approx(expected, abs=0.1)
+        # No canopy in the cube: the effective sun is the geometric one, digit for digit.
+        assert leg["effective_sun_fraction"] == leg["sun_fraction"]
+
+
+def test_tree_shade_costs_alpha_tau_and_beta_buys_it_back() -> None:
+    """Two edges of equal length, one under a crown and one behind a wall.
+
+    With beta = 0 the wall wins: the crown lets tau of the sun through. Trees
+    win again only once building shade costs more than that, beta > alpha * tau.
+    """
+    import numpy as np
+
+    from shade_api.shaded_routes import _edge_cost, _penalized_share
+    from shade_core.shade import CANOPY_TRANSMITTANCE
+
+    edge_len = np.array([10.0, 10.0])
+    sun = np.array([0.0, 0.0], dtype=np.float32)
+    canopy = np.array([1.0, 0.0], dtype=np.float32)  # edge 0 under a crown
+    other = np.clip(1.0 - sun - canopy, 0.0, 1.0).astype(np.float64)  # edge 1 behind a wall
+    penalized = _penalized_share(sun, canopy, "shade")
+    alpha = 4.0
+    tree, wall = _edge_cost(edge_len, penalized, other, alpha, 0.0)
+    assert tree == pytest.approx(10.0 * (1.0 + alpha * CANOPY_TRANSMITTANCE))
+    assert wall == pytest.approx(10.0)
+    assert wall < tree
+    beta = alpha * CANOPY_TRANSMITTANCE + 0.1
+    tree, wall = _edge_cost(edge_len, penalized, other, alpha, beta)
+    assert tree < wall
+
+
+def test_seeking_sun_penalizes_the_effective_shade() -> None:
+    """Prefer=sun pays alpha for 1 - effective sun, and never drops below the length."""
+    import numpy as np
+
+    from shade_api.shaded_routes import _edge_cost, _penalized_share
+    from shade_core.shade import CANOPY_TRANSMITTANCE
+
+    sun = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    canopy = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    penalized = _penalized_share(sun, canopy, "sun")
+    assert penalized == pytest.approx([0.0, 1.0 - CANOPY_TRANSMITTANCE, 1.0])
+    cost = _edge_cost(np.ones(3), penalized, np.zeros(3), 2.0, 0.0)
+    assert cost.min() >= 1.0
+    assert cost[0] < cost[1] < cost[2]  # sunny < under a crown < behind a wall
+
+
+def test_pareto_front_compares_effective_sun() -> None:
+    """A route with less geometric sun but a long walk under crowns can lose.
+
+    Counted geometrically, B (20 m of sun) would be dominated by A (10 m).
+    Counting the crowns at tau, A has 10 + 0.2 * 80 = 26 effective metres and B
+    20: B is a real step down for 10 m more, so both are offered.
+    """
+    import numpy as np
+
+    from shade_api.routing import RouteLeg
+    from shade_api.shaded_routes import _pareto_front
+
+    def leg(length: float, sun: float, veg: float) -> RouteLeg:
+        return RouteLeg(
+            xs=np.zeros(2),
+            ys=np.zeros(2),
+            length_m=length,
+            sun_length_m=sun,
+            veg_shade_length_m=veg,
+        )
+
+    front = _pareto_front([(0.0, leg(100.0, 10.0, 80.0)), (1.0, leg(110.0, 20.0, 0.0))])
+    assert [round(item[1].length_m) for item in front] == [100, 110]
+
+
+def test_pareto_front_seeking_sun_keeps_sunnier_routes() -> None:
+    """In sun mode the front trades length for less shade, not less sun."""
+    import numpy as np
+
+    from shade_api.routing import RouteLeg
+    from shade_api.shaded_routes import _pareto_front
+
+    def leg(length: float, sun: float) -> RouteLeg:
+        return RouteLeg(
+            xs=np.zeros(2),
+            ys=np.zeros(2),
+            length_m=length,
+            sun_length_m=sun,
+            veg_shade_length_m=0.0,
+        )
+
+    front = _pareto_front(
+        [
+            (0.0, leg(100.0, 20.0)),  # shortest, 80 m of shade: survives
+            (1.0, leg(120.0, 40.0)),  # 80 m of shade again for more length: dominated
+            (2.0, leg(130.0, 110.0)),  # 20 m of shade: survives
+        ],
+        "sun",
+    )
+    assert [round(item[1].length_m) for item in front] == [100, 130]
+
+
+def test_prefer_sun_walks_less_shade_than_prefer_shade(routes_client: TestClient) -> None:
+    """At winter noon the pocket edge is in the cube's shadow: seeking sun avoids it."""
+    shade = _route(routes_client, alpha=4.0).json()
+    sun = _route(routes_client, alpha=4.0, prefer="sun").json()
+    assert sun["prefer"] == "sun"
+
+    def shade_m(leg: dict[str, Any]) -> float:
+        return float(leg["length_m"] - leg["effective_sun_length_m"])
+
+    assert shade_m(sun["shaded"]) <= shade_m(sun["shortest"]) + 0.1
+    assert shade_m(sun["shaded"]) <= shade_m(shade["shaded"]) + 0.1
+    assert sun["shortest"] == shade["shortest"]
+
+
+def test_prefer_sun_with_beta_is_400(routes_client: TestClient) -> None:
+    response = _route(routes_client, alpha=2.0, beta=0.5, prefer="sun")
+    assert response.status_code == 400
+    assert "prefer=sun" in response.json()["detail"]
+
+
+def test_prefer_must_be_shade_or_sun(routes_client: TestClient) -> None:
+    assert _route(routes_client, prefer="moon").status_code == 422
+
+
+def test_prefer_sun_at_night_is_the_shortest(routes_client: TestClient) -> None:
+    body = _route(routes_client, at="2026-12-21T03:00", prefer="sun").json()
+    assert body["status"] == "night"
+    assert _without_segments(body["shaded"]) == _without_segments(body["shortest"])
+
+
 def test_alternatives_absent_by_default(routes_client: TestClient) -> None:
     assert _route(routes_client).json()["alternatives"] is None
 

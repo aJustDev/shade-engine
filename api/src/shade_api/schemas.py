@@ -1,7 +1,7 @@
 """Response models: the public wire format of the API."""
 
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -233,6 +233,16 @@ class RouteLegOut(BaseModel):
             "or terrain"
         )
     )
+    effective_sun_length_m: float = Field(
+        description=(
+            "Meters in the sun counting tree shade as canopy_transmittance of a "
+            "meter: sun_length_m + canopy_transmittance * veg_shade_length_m. "
+            "What the router pays alpha for"
+        )
+    )
+    effective_sun_fraction: float = Field(
+        description="effective_sun_length_m / length_m; 0 at night and for a zero-length route"
+    )
     segments: list[RouteSegmentOut] | None = Field(
         default=None,
         description=(
@@ -271,7 +281,21 @@ class ShadedRouteOut(BaseModel):
     beta: float = Field(
         description=(
             "Tree preference used: shade cast by buildings or terrain costs "
-            "(1 + beta) times its length, tree shade costs its bare length"
+            "(1 + beta) times its length, tree shade (1 + alpha * "
+            "canopy_transmittance)"
+        )
+    )
+    prefer: Literal["shade", "sun"] = Field(
+        description=(
+            "What alpha was paid for: 'shade' penalizes the effective sun, 'sun' "
+            "the effective shade"
+        )
+    )
+    canopy_transmittance: float = Field(
+        description=(
+            "Share of the direct sun a crown in leaf lets through, as the "
+            "routes count it: a meter in tree shade is this much of a meter "
+            "in the sun"
         )
     )
     sun: SunOut
