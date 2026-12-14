@@ -79,7 +79,8 @@ def test_without_an_area_the_whole_padded_bbox_still_has_to_be_covered(tmp_path:
 
 
 def test_an_icgc_city_reads_its_cache_without_trying_the_cnig(tmp_path: Path) -> None:
-    """``lidar: icgc`` has no downloader: the CNIG one would hit its reCAPTCHA."""
+    """``lidar: icgc`` has no downloader: its sheets are fetched by hand from
+    the ICGC's open directory (shade-docs: learning/icgc-lidar.md)."""
     from shade_pipeline.cli import _make_source
 
     config = CUBE_CITY.model_copy(update={"sources": {"lidar": "icgc"}})

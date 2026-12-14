@@ -1,5 +1,7 @@
-"""CNIG driver: tile math, catalog parsing, resumable downloads. No network."""
+"""CNIG driver: tile math, catalog parsing, gated downloads. No network."""
 
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -55,40 +57,102 @@ def _catalog_html(entries: list[tuple[str, str]], total: int) -> str:
 
 
 class FakeCnig:
-    """MockTransport handler mimicking the two verified CNIG endpoints."""
+    """MockTransport handler mimicking the gated CNIG endpoints.
 
-    def __init__(self, catalog: list[str], files: dict[str, bytes], page_size: int = 20) -> None:
+    The real center answers GET with 403 on every endpoint but the viewer
+    page (403 before answering), answers ``preAutorizarDescarga`` and
+    ``initDescargaDir`` with JSON, and streams the LAZ from ``descargaDir``;
+    the fake does the same. Its issued id differs from the catalog sec on
+    purpose, so a download form posting the catalog sec instead of the
+    issued one fails here the way it would in the field.
+    """
+
+    def __init__(
+        self,
+        catalog: list[str],
+        files: dict[str, bytes],
+        page_size: int = 20,
+        autorizado: str = "S",
+        muestra_lic: str = "NO",
+    ) -> None:
         self.catalog = catalog
         self.files = files
         self.page_size = page_size
+        self.autorizado = autorizado
+        self.muestra_lic = muestra_lic
         self.secs = {name: str(1000 + i) for i, name in enumerate(catalog)}
+        self.issued = {sec: sec + "99" for sec in self.secs.values()}
+        self.name_by_issued = {self.issued[sec]: name for name, sec in self.secs.items()}
         self.pages_requested: list[int] = []
         self.downloads: list[str] = []
+        self.download_forms: list[dict[str, str]] = []
+        self.tokens: list[str] = []
+        self.events: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        # The real center rejects GET on both endpoints with 403 (the
+        path = request.url.path
+        if path.endswith("lidar-tercera-cobertura"):
+            # The viewer page is the one GET the center answers.
+            self.events.append("view")
+            return httpx.Response(200, text="<html>viewer</html>")
+        # The real center rejects GET on the gated endpoints with 403 (the
         # catalog one since 2026-08): the fake does too, so a regression
         # back to GET fails these tests the same way it fails in the field.
         if request.method != "POST":
             return httpx.Response(403)
-        if request.url.path.endswith("archivosSerie"):
-            form = parse_qs(request.content.decode())
+        # keep_blank_values: the honeypot is sent empty and parse_qs would
+        # otherwise drop it from the form the assertions inspect.
+        form = parse_qs(request.content.decode(), keep_blank_values=True)
+        if path.endswith("archivosSerie"):
             page = int(form["numPagina"][0])
             self.pages_requested.append(page)
             window = self.catalog[(page - 1) * self.page_size : page * self.page_size]
             entries = [(name, self.secs[name]) for name in window]
             return httpx.Response(200, text=_catalog_html(entries, len(self.catalog)))
-        sec = parse_qs(request.content.decode())["secDescDirLA"][0]
-        name = next(n for n, s in self.secs.items() if s == sec)
+        if path.endswith("preAutorizarDescarga"):
+            self.events.append("authorize")
+            self.tokens.append(form["recaptchaToken"][0])
+            return httpx.Response(
+                200,
+                json={
+                    "autorizado": self.autorizado,
+                    "muestraLic": None,
+                    "nuevaVentana": None,
+                    "secuencialDescDir": None,
+                    "textLicForm": None,
+                },
+            )
+        if path.endswith("initDescargaDir"):
+            sec = form["secuencial"][0]
+            return httpx.Response(
+                200,
+                json={
+                    "autorizado": None,
+                    "muestraLic": self.muestra_lic,
+                    "nuevaVentana": "N",
+                    "secuencialDescDir": self.issued[sec],
+                    "textLicForm": None,
+                },
+            )
+        issued = form["secDescDirLA"][0]
+        name = self.name_by_issued[issued]
+        self.events.append("download")
         self.downloads.append(name)
+        self.download_forms.append({key: values[0] for key, values in form.items()})
         return httpx.Response(200, content=self.files[name])
 
     def client(self) -> httpx.Client:
         return httpx.Client(transport=httpx.MockTransport(self.handler))
 
 
-def _source(fake: FakeCnig, cache_dir: Path) -> CnigSource:
-    return CnigSource(cache_dir, "EPSG:25830", client=fake.client(), throttle_s=0.0)
+def _source(fake: FakeCnig, cache_dir: Path, token: Callable[[], str] | None = None) -> CnigSource:
+    if token is None:
+
+        def fake_token() -> str:
+            return "fake-recaptcha-token"
+
+        token = fake_token
+    return CnigSource(cache_dir, "EPSG:25830", client=fake.client(), throttle_s=0.0, token=token)
 
 
 def _full_fake(tmp_path: Path, extra_catalog: list[str] | None = None) -> FakeCnig:
@@ -192,7 +256,9 @@ def test_catalog_parse_failure_is_instructive(tmp_path: Path) -> None:
         return httpx.Response(200, text="<html>maintenance</html>")
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    source = CnigSource(tmp_path / "cache", "EPSG:25830", client=client, throttle_s=0.0)
+    source = CnigSource(
+        tmp_path / "cache", "EPSG:25830", client=client, throttle_s=0.0, token=lambda: "t"
+    )
     with pytest.raises(CnigError, match="--lidar-dir"):
         source.files_covering(BBOX, BUFFER)
 
@@ -210,11 +276,13 @@ def test_download_not_lasf_fails_keeping_cache(tmp_path: Path) -> None:
     assert not list(cache.glob("*.part"))  # no half-written leftovers
 
 
-def test_download_403_says_it_is_the_recaptcha_gate(tmp_path: Path) -> None:
-    """Since 2026-12 the center answers 403 to every download without a token.
+def test_download_403_says_the_form_or_the_user_agent_changed(tmp_path: Path) -> None:
+    """A 403 on descargaDir after a successful authorization is no longer the token gate.
 
-    The generic "rerun to retry" message would send the operator into a loop
-    that cannot succeed, so the 403 gets its own explanation.
+    The file was authorized moments ago with a fresh token, so the center
+    refused the form itself: honeypot, nav_signature or the User-Agent. The
+    generic "rerun to retry" message would send the operator into a loop
+    that cannot succeed.
     """
     fake = _full_fake(tmp_path)
 
@@ -224,8 +292,74 @@ def test_download_403_says_it_is_the_recaptcha_gate(tmp_path: Path) -> None:
         return fake.handler(request)
 
     client = httpx.Client(transport=httpx.MockTransport(gated))
-    source = CnigSource(tmp_path / "cache", "EPSG:25830", client=client, throttle_s=0.0)
-    with pytest.raises(CnigError, match="reCAPTCHA"):
+    source = CnigSource(
+        tmp_path / "cache", "EPSG:25830", client=client, throttle_s=0.0, token=lambda: "t"
+    )
+    with pytest.raises(CnigError, match="403 even after authorizing"):
+        source.files_covering(BBOX, BUFFER)
+
+
+def test_viewer_page_is_visited_before_any_gate_call(tmp_path: Path) -> None:
+    """The run loads the viewer first, so the gate sees a normal session."""
+    fake = _full_fake(tmp_path)
+    _source(fake, tmp_path / "cache").files_covering(BBOX, BUFFER)
+    assert fake.events[0] == "view"
+    assert fake.events.count("authorize") == len(TILES)
+
+
+def test_one_fresh_token_per_tile(tmp_path: Path) -> None:
+    """The gate authorizes one file per token, as the viewer's click does."""
+    fake = _full_fake(tmp_path)
+    used: list[str] = []
+
+    def token() -> str:
+        used.append("token")
+        return f"token-{len(used)}"
+
+    _source(fake, tmp_path / "cache", token=token).files_covering(BBOX, BUFFER)
+    assert fake.tokens == [f"token-{i}" for i in range(1, len(TILES) + 1)]
+
+
+def test_download_form_posts_issued_id_and_human_fields(tmp_path: Path) -> None:
+    """The viewer's own click flow: authorize, init, post what init issued.
+
+    The fake's issued id differs from the catalog sec, and the form carries
+    the empty honeypot and the human signature the page's onsubmit sets; a
+    form posting the catalog sec or missing a field fails here.
+    """
+    fake = _full_fake(tmp_path)
+    _source(fake, tmp_path / "cache").files_covering(BBOX, BUFFER)
+    assert len(fake.download_forms) == len(TILES)
+    for name, form in zip(fake.downloads, fake.download_forms, strict=True):
+        sec = fake.secs[name]
+        assert form["secDescDirLA"] == fake.issued[sec] != sec
+        assert form["secuencial_descarga_bf0d0a19"] == ""
+        assert form["nav_signature"] == "HUMAN_CONFIRMED"
+
+
+def test_refused_token_fails_loudly(tmp_path: Path) -> None:
+    fake = _full_fake(tmp_path)
+    fake.autorizado = "N"
+    with pytest.raises(CnigError, match="did not authorize"):
+        _source(fake, tmp_path / "cache").files_covering(BBOX, BUFFER)
+
+
+def test_license_modal_fails_loudly(tmp_path: Path) -> None:
+    fake = _full_fake(tmp_path)
+    fake.muestra_lic = "SI"
+    with pytest.raises(CnigError, match="accepted by hand"):
+        _source(fake, tmp_path / "cache").files_covering(BBOX, BUFFER)
+
+
+def test_missing_extra_says_what_to_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No token injected and no cnig extra: instructions, not a bare ImportError."""
+    fake = _full_fake(tmp_path)
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    source = CnigSource(tmp_path / "cache", "EPSG:25830", client=fake.client(), throttle_s=0.0)
+    with pytest.raises(CnigError, match="cnig extra"):
         source.files_covering(BBOX, BUFFER)
 
 

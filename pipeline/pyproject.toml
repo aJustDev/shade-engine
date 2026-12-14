@@ -25,6 +25,11 @@ dependencies = [
 # the base install so the CLI stays lean and the production image, which runs
 # only `recolor` and the API, never carries it.
 tui = ["textual>=8.2"]
+# The CNIG driver needs a real browser to obtain reCAPTCHA v3 tokens (the
+# center verifies them server-side since 2026-12). Kept out of the base
+# install like `tui`: production never downloads LiDAR. The browser binary
+# itself comes from `playwright install chromium`, not from the wheel.
+cnig = ["playwright>=1.49"]
 
 [project.scripts]
 shade-engine = "shade_pipeline.cli:app"
