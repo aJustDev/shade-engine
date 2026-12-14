@@ -293,6 +293,38 @@ def load_coverage(artifact_dir: str | Path) -> npt.NDArray[np.bool_] | None:
     return mask
 
 
+PACKED_MASK_STRIP_ROWS: Final = 1024
+"""Rows read per strip when packing a mask: ~14 MiB of dense bytes for Barcelona."""
+
+
+def read_packed_mask(src: rasterio.DatasetReader) -> npt.NDArray[np.uint8]:
+    """Band 1 of ``src`` as a bit mask (nonzero = True), eight pixels per byte.
+
+    ``np.packbits(..., axis=1)`` packs each row on its own, so the result is
+    ``rows x ceil(cols / 8)`` and a row never shares a byte with the next one.
+    Inside a byte the first pixel is the most significant bit; the padding of
+    the last byte of a row is zeros, out of reach of any valid column. Read by
+    strips so the dense band never exists whole.
+    """
+    rows, cols = int(src.height), int(src.width)
+    packed = np.empty((rows, (cols + 7) // 8), dtype=np.uint8)
+    for top in range(0, rows, PACKED_MASK_STRIP_ROWS):
+        height = min(PACKED_MASK_STRIP_ROWS, rows - top)
+        strip = src.read(1, window=Window(0, top, cols, height))
+        packed[top : top + height] = np.packbits(strip != 0, axis=1)
+    return packed
+
+
+def packed_mask_at(packed: npt.NDArray[np.uint8], row: int, col: int) -> bool:
+    """Whether pixel (row, col) is set in a mask packed by :func:`read_packed_mask`.
+
+    Column ``col`` lives in byte ``col >> 3`` (col // 8) of its row, at bit
+    ``7 - (col & 7)`` counting from the least significant: packbits puts the
+    first pixel of each byte in the most significant bit.
+    """
+    return bool((int(packed[row, col >> 3]) >> (7 - (col & 7))) & 1)
+
+
 def load_scene(artifact_dir: str | Path) -> ShadeScene:
     """Everything the engine needs to answer queries about one city version.
 
@@ -459,17 +491,23 @@ class SceneReader:
 
     def _load_coverage(
         self, directory: Path, georef: tuple[float, tuple[float, float]]
-    ) -> npt.NDArray[np.bool_] | None:
-        """The computation-area mask, read whole; None when the city has none.
+    ) -> npt.NDArray[np.uint8] | None:
+        """The computation-area mask, read whole and packed to one bit per pixel.
 
-        Whole rather than windowed on purpose. It is one byte per pixel (56 MB
-        for Cordoba, beside a block cache of ~84 MiB) and it is consulted by
-        :meth:`contains`, which runs *before* any block is loaded: paying a COG
-        read there would put a decompression on the rejection path of every
+        None when the city has none: an artifact directory built before areas
+        existed simply computed its whole bbox.
+
+        Whole rather than windowed on purpose: it is consulted by
+        :meth:`contains`, which runs *before* any block is loaded, and paying a
+        COG read there would put a decompression on the rejection path of every
         query that lands outside the city.
 
-        Optional, like the vegetation-free cube: an artifact directory built
-        before areas existed simply computed its whole bbox.
+        Packed (``np.packbits``, eight pixels per byte, most significant bit
+        first) because every API worker holds one per city. At a byte per pixel
+        Barcelona's 238 Mpx box was 227 MiB per worker, and two workers filled
+        the container's 1 GiB with the other cities (fase 15). Packed it is
+        ~29 MiB, and Cordoba's ~9. The file is read and packed by strips of
+        rows, so loading never holds the dense array either.
         """
         path = directory / COVERAGE_FILENAME
         if not path.exists():
@@ -481,8 +519,7 @@ class SceneReader:
                 )
             if (int(src.height), int(src.width)) != (self._rows, self._cols):
                 raise ValueError(f"{path}: shape does not match the horizon's")
-            mask: npt.NDArray[np.bool_] = src.read(1) != 0
-        return mask
+            return read_packed_mask(src)
 
     @property
     def cached_blocks(self) -> int:
@@ -517,7 +554,7 @@ class SceneReader:
             return True
         col = math.floor((x - x_min) / self._resolution_m)
         row = math.floor((y_max - y) / self._resolution_m)
-        return bool(self._coverage[row, col])
+        return packed_mask_at(self._coverage, row, col)
 
     def scene_for(self, x: float, y: float) -> tuple[ShadeScene, float, float]:
         """Block-local scene plus the pixel-center point to query it with.

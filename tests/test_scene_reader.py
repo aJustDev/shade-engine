@@ -8,13 +8,18 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
+import rasterio
 
 import synthetic
 from shade_core.artifacts import (
     CANOPY_FILENAME,
+    COVERAGE_FILENAME,
     HORIZON_NOVEG_FILENAME,
+    PACKED_MASK_STRIP_ROWS,
     SceneReader,
     load_scene,
+    packed_mask_at,
+    read_packed_mask,
 )
 from shade_core.shade import ShadeScene, ShadeState, ShadeType, is_shaded, shade_timeline
 from shade_core.solar import SunPosition, sun_position
@@ -139,6 +144,52 @@ def test_contains_is_false_outside_the_computation_area(masked_city: Path) -> No
         assert not reader.contains(*east)
         # Still on the grid, though: the raster covers the whole bbox either way.
         assert reader.metadata.bbox == (X_MIN, Y_MIN, X_MAX, Y_MAX)
+
+
+def test_contains_matches_the_coverage_mask_pixel_for_pixel(
+    masked_city: Path, tmp_path: Path
+) -> None:
+    """Packing the mask to bits changes its size, never an answer.
+
+    A random coverage over the whole grid, so every byte holds a mix of set
+    and unset bits, and the check walks every pixel centre, edges included.
+    """
+    city = tmp_path / "v1"
+    shutil.copytree(masked_city, city)
+    rng = np.random.default_rng(15)
+    mask = rng.random((80, 80)) < 0.5
+    transform = transform_from_bbox((X_MIN, Y_MIN, X_MAX, Y_MAX), 1.0)
+    write_cog(city / COVERAGE_FILENAME, mask.astype(np.uint8), transform, "EPSG:25830")
+    with SceneReader(city) as reader:
+        answers = np.array(
+            [
+                [reader.contains(X_MIN + col + 0.5, Y_MAX - row - 0.5) for col in range(80)]
+                for row in range(80)
+            ]
+        )
+    assert np.array_equal(answers, mask)
+
+
+@pytest.mark.parametrize("cols", [1, 7, 8, 9, 21])
+def test_packed_mask_reads_back_every_pixel_whatever_the_width(tmp_path: Path, cols: int) -> None:
+    """Widths that are not a multiple of 8 leave a padded last byte per row.
+
+    The padding must stay out of reach, and the strips must stitch: more rows
+    than one strip, so the seam between two reads is crossed too.
+    """
+    rows = PACKED_MASK_STRIP_ROWS + 3
+    rng = np.random.default_rng(cols)
+    mask = rng.random((rows, cols)) < 0.5
+    path = tmp_path / "mask.tif"
+    transform = transform_from_bbox((X_MIN, Y_MAX - rows, X_MIN + cols, Y_MAX), 1.0)
+    write_cog(path, mask.astype(np.uint8), transform, "EPSG:25830")
+    with rasterio.open(path) as src:
+        packed = read_packed_mask(src)
+    assert packed.shape == (rows, (cols + 7) // 8)
+    read_back = np.array(
+        [[packed_mask_at(packed, row, col) for col in range(cols)] for row in range(rows)]
+    )
+    assert np.array_equal(read_back, mask)
 
 
 def test_a_city_without_an_area_contains_its_whole_bbox(reader: SceneReader) -> None:
