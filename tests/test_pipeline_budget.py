@@ -50,14 +50,14 @@ def test_sweep_estimate_scales_with_the_knobs() -> None:
 
 
 def test_tiles_estimate_covers_the_measured_instant() -> None:
-    """One Montilla render worker peaked at 637 MiB by strips; the model sits above.
+    """A Montilla render worker by cause peaked at 851.2 MiB; the model sits above.
 
     And not far above: this is the number that decides how many tile workers
-    fit. Measured on 2026-12-12 with ``bench/s8_render_peaks.py`` (VmHWM, one
-    instant, the default 1,536-row strip over 4253 x 6414 px).
+    fit. Measured on 2026-12-14 by the render's own self-check (peak RSS over
+    86 instants, the default 2,048-row strip over 3830 x 5370 px).
     """
-    estimate = estimate_tiles_worker_bytes(6414, 4253)
-    assert 637 * 2**20 < estimate < 1.25 * 637 * 2**20
+    estimate = estimate_tiles_worker_bytes(5370, 3830)
+    assert 851.2 * 2**20 < estimate < 1.25 * 851.2 * 2**20
 
 
 def test_tiles_estimate_covers_every_measured_strip_height() -> None:
@@ -76,13 +76,14 @@ def test_tiles_estimate_follows_the_strip_more_than_the_city() -> None:
 
 
 def test_tiles_estimate_covers_the_measured_barcelona_worker() -> None:
-    """Barcelona, the city that set the ceiling: 1,098 MiB measured by strips.
+    """Barcelona, the city that set the ceiling: ~1,378 MiB measured by cause.
 
-    Against 12.0 GiB before S8.3. The strip line alone said 743 MiB; the city
-    term is what covers the write phase that grew with it.
+    Against 12.0 GiB before S8.3. The self-check printed 115% of the 1,198 MiB
+    the old coefficients modelled (2026-12-14), so the peak lies below 1,385;
+    the city term is what covers the write phase that grows with it.
     """
     estimate = estimate_tiles_worker_bytes(16444, 14508)
-    assert 1098 * 2**20 < estimate < 1.25 * 1098 * 2**20
+    assert 1385 * 2**20 < estimate < 1.25 * 1372 * 2**20
 
 
 def test_the_parent_and_the_graph_estimates_cover_what_was_measured() -> None:

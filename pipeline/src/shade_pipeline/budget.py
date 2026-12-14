@@ -197,7 +197,7 @@ def estimate_sweep_worker_bytes(
     return cubes + surfaces + working + in_flight
 
 
-TILES_STRIP_BYTES_PER_PIXEL: Final = 40
+TILES_STRIP_BYTES_PER_PIXEL: Final = 48
 """Peak bytes one render worker adds per pixel of the strip it is working on.
 
 Since S8.3 a worker never holds a whole-city array: it produces an instant's
@@ -218,8 +218,17 @@ still prints the peak it saw against this model at the end of every render.
 Before S8.3 the model was 51 B per pixel of the *bbox*, measured on twelve
 Montilla workers on 2026-09-04: 1.6 GiB a worker there, and 11.7 GiB in
 Barcelona, which is what capped the phase at a few workers per machine.
+
+The render by cause (fase 14, [[ADR-034]]) carries three horizon margins
+instead of two, and its peaks came out above the 40 B and 2 B this model had
+(2026-12-14, the self-check at the end of each render): Montilla 851.2 MiB
+against 798.4 modelled (2,048-row strip, 3830 x 5370 px), Barcelona ~1,378
+MiB against 1,198 (512 rows, 14508 x 16444). Solving the two for the two
+coefficients gives 5.4 B more per strip pixel and 0.6 B more per city
+pixel; rounded up to 48 and 3, Montilla sits 3% under the model and
+Barcelona 7%.
 """
-TILES_CITY_BYTES_PER_PIXEL: Final = 2
+TILES_CITY_BYTES_PER_PIXEL: Final = 3
 """What the write phase still adds per pixel of the city's bbox.
 
 The strip line above was calibrated on Montilla and predicted 743 MiB for a
