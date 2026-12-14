@@ -67,10 +67,12 @@ class OsmnxFootprintSource:
     cache_dir: Path = DEFAULT_OSM_CACHE
 
     def fetch(self, bbox_wgs84: Bbox, crs: str) -> list[BaseGeometry]:
+        from shade_pipeline.graph import configure_osmnx
+
+        configure_osmnx(self.cache_dir)
         import osmnx as ox  # lazy: pulls geopandas; only this path pays the import
         from osmnx._errors import InsufficientResponseError
 
-        ox.settings.cache_folder = str(self.cache_dir)
         west, south, east, north = bbox_wgs84
         try:
             features = ox.features_from_bbox((west, south, east, north), tags={"building": True})

@@ -24,12 +24,13 @@ Network access is confined to :class:`OsmnxWalkSource` behind the
 inject a synthetic graph and exercise everything below the download.
 """
 
+import os
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Final, Protocol
 
 import networkx as nx
 import numpy as np
@@ -75,6 +76,10 @@ from shade_pipeline.tiles import (
 
 DEFAULT_SPACING_M = 5.0
 DEFAULT_OSM_CACHE = Path("data/cache/osm")
+# Another public Overpass server for when the default one is out of reach
+# (2026-12-14: overpass-api.de refused every connection from the build
+# machine while answering from elsewhere). Unset means osmnx's default.
+OVERPASS_URL_ENV: Final = "SHADE_OVERPASS_URL"
 
 # Below this an "edge" is a projection artifact, not a walkable segment.
 _MIN_EDGE_LENGTH_M = 0.01
@@ -84,6 +89,22 @@ class GraphSource(Protocol):
     def fetch(self, bbox_wgs84: Bbox) -> nx.MultiDiGraph:
         """Walk network covering the WGS84 (west, south, east, north) bbox."""
         ...
+
+
+def configure_osmnx(cache_dir: Path) -> None:
+    """Point osmnx at our cache and, if :data:`OVERPASS_URL_ENV` is set, at that server.
+
+    Overpass is a query API over the OSM database with several public
+    instances holding the same data; which one answers does not change the
+    graph, only the minutes the data lags behind OSM. The cache key includes
+    the server URL, so switching servers downloads once more.
+    """
+    import osmnx as ox  # lazy: pulls geopandas; only this path pays the import
+
+    ox.settings.cache_folder = str(cache_dir)
+    url = os.environ.get(OVERPASS_URL_ENV)
+    if url:
+        ox.settings.overpass_url = url
 
 
 @dataclass(frozen=True)
@@ -100,9 +121,9 @@ class OsmnxWalkSource:
     cache_dir: Path = DEFAULT_OSM_CACHE
 
     def fetch(self, bbox_wgs84: Bbox) -> nx.MultiDiGraph:
+        configure_osmnx(self.cache_dir)
         import osmnx as ox  # lazy: pulls geopandas; only this path pays the import
 
-        ox.settings.cache_folder = str(self.cache_dir)
         west, south, east, north = bbox_wgs84
         graph: nx.MultiDiGraph = ox.graph_from_bbox((west, south, east, north), network_type="walk")
         return graph

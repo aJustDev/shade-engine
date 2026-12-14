@@ -27,9 +27,11 @@ from shade_core.routegraph import (
 from shade_core.solar import sun_position
 from shade_pipeline.cli import app
 from shade_pipeline.graph import (
+    OVERPASS_URL_ENV,
     GraphArrays,
     OsmnxWalkSource,
     build_graph,
+    configure_osmnx,
     edge_state_fractions,
     extract_graph_arrays,
     graph_ladder,
@@ -479,3 +481,22 @@ def test_the_graph_keeps_both_leaf_states_only_with_deciduous_trees(
     shutil.copytree(built_city, cube)
     build_graph(CUBE_CITY, cube, graph_fixture.SyntheticWalkSource())
     assert load_route_graph(cube).fractions_leafless is None, "no deciduous tree, no copy"
+
+
+def test_configure_osmnx_takes_the_overpass_server_from_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import osmnx as ox
+
+    default = ox.settings.overpass_url
+    monkeypatch.setattr(ox.settings, "overpass_url", default)
+    monkeypatch.setattr(ox.settings, "cache_folder", ox.settings.cache_folder)
+
+    monkeypatch.delenv(OVERPASS_URL_ENV, raising=False)
+    configure_osmnx(tmp_path)
+    assert ox.settings.overpass_url == default
+    assert ox.settings.cache_folder == str(tmp_path)
+
+    monkeypatch.setenv(OVERPASS_URL_ENV, "https://mirror.example/api")
+    configure_osmnx(tmp_path)
+    assert ox.settings.overpass_url == "https://mirror.example/api"
