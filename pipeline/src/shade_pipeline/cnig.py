@@ -88,6 +88,12 @@ RECAPTCHA_ACTION: Final = "preautorizar_descarga"
 # grecaptcha.execute has been seen to hang instead of resolving; the race
 # against this timer in _TOKEN_JS turns that hang into a CnigError.
 _TOKEN_TIMEOUT_MS: Final = 45_000
+# Reaching the viewer and getting a token is the run's most fragile link: a
+# 2026-12-14 download lost two cities on their first tile, one navigation
+# dying on a network change and one captcha script that never arrived. A
+# failed attempt closes the browser and is tried again, behind this pause.
+_TOKEN_ATTEMPTS: Final = 3
+_TOKEN_RETRY_S: Final = 5.0
 
 # The download form the viewer posts: the issued id, a honeypot input that a
 # human leaves empty, and the signature its onsubmit sets. The honeypot name
@@ -285,7 +291,27 @@ class PlaywrightTokenSource:
         self._page = None
 
     def token(self) -> str:
-        """One fresh token; the first call opens the browser and the page."""
+        """One fresh token; the first call opens the browser and the page.
+
+        A failed attempt -- the browser never reached the viewer, the
+        captcha script never arrived, the token never came -- closes the
+        browser and is tried again, up to ``_TOKEN_ATTEMPTS`` times behind a
+        growing pause. A missing cnig extra cannot heal that way: it is
+        raised on the spot.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return self._token_once()
+            except CnigError as exc:
+                if isinstance(exc.__cause__, ImportError) or attempt >= _TOKEN_ATTEMPTS:
+                    raise
+                self.close()
+                time.sleep(_TOKEN_RETRY_S * attempt)
+
+    def _token_once(self) -> str:
+        """One attempt: open-or-reuse the page, then run the page's execute."""
         try:
             from playwright.sync_api import Error as PlaywrightError
         except ImportError as exc:

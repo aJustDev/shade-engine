@@ -11,9 +11,11 @@ import pytest
 
 import laz_fixture
 from shade_pipeline.cnig import (
+    _MISSING_EXTRA,
     USER_AGENT,
     CnigError,
     CnigSource,
+    PlaywrightTokenSource,
     bbox_polygon_wgs84,
     expected_tiles,
     new_client,
@@ -361,6 +363,54 @@ def test_missing_extra_says_what_to_install(
     source = CnigSource(tmp_path / "cache", "EPSG:25830", client=fake.client(), throttle_s=0.0)
     with pytest.raises(CnigError, match="cnig extra"):
         source.files_covering(BBOX, BUFFER)
+
+
+def test_a_flaky_token_browser_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A browser that never reaches the viewer does not end the run at once.
+
+    The 2026-12-14 download lost cordoba and lucena on their first tile: one
+    navigation died on a network change, the other reached the page but its
+    captcha script never came. Each failure closes the browser and is tried
+    again; here the third attempt opens and the token comes back.
+    """
+    monkeypatch.setattr("shade_pipeline.cnig.time.sleep", lambda _seconds: None)
+    source = PlaywrightTokenSource()
+    opened = {"n": 0}
+
+    class Page:
+        def evaluate(self, _script: str, _args: list[str]) -> str:
+            return "token-3"
+
+    def flaky_open() -> Page:
+        opened["n"] += 1
+        if opened["n"] < 3:
+            raise CnigError("the token browser did not reach the CNIG viewer (network changed)")
+        return Page()
+
+    monkeypatch.setattr(source, "_open", flaky_open)
+    assert source.token() == "token-3"
+    assert opened["n"] == 3
+
+
+def test_a_missing_extra_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The extra being absent cannot heal by trying again: one attempt, loud.
+
+    The retry exists for flaky networks and captcha scripts; a missing
+    playwright install fails the same way every time, so token raises it on
+    the spot instead of burning the attempts and their pauses.
+    """
+    monkeypatch.setattr("shade_pipeline.cnig.time.sleep", lambda _seconds: None)
+    source = PlaywrightTokenSource()
+    opened = {"n": 0}
+
+    def missing_extra() -> None:
+        opened["n"] += 1
+        raise CnigError(_MISSING_EXTRA) from ImportError("No module named 'playwright'")
+
+    monkeypatch.setattr(source, "_open", missing_extra)
+    with pytest.raises(CnigError, match="cnig extra"):
+        source.token()
+    assert opened["n"] == 1
 
 
 def test_missing_tile_raises_coverage_error(tmp_path: Path) -> None:
